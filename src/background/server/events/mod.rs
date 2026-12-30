@@ -8,16 +8,16 @@ mod tokens;
 
 use seelen_core::handlers::SelfEventsToken;
 
-use super::http::LOCAL_API_PORT;
+use super::http::active_api_port;
 
-pub use connection::events_ws;
+pub use connection::{events_ws, handle_external_connection};
 pub use hub::EVENTS_HUB;
 
 impl crate::tauri_handlers::Handlers {
     pub fn get_self_token(webview: tauri::WebviewWindow) -> SelfEventsToken {
         SelfEventsToken {
             token: tokens::get_or_create(webview.label()).to_string(),
-            endpoint: format!("ws://127.0.0.1:{LOCAL_API_PORT}/events"),
+            endpoint: format!("ws://127.0.0.1:{}/events", active_api_port()),
         }
     }
 }

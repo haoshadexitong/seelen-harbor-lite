@@ -6,8 +6,8 @@ use slu_ipc::{
 };
 
 use crate::{
-    cli::{process_app_command, uri::process_uri},
-    error::{Result, ResultLogExt},
+    cli::process_app_command,
+    error::Result,
     system_modules::system_tray::SystemTrayManager,
 };
 
@@ -36,7 +36,7 @@ impl SelfPipe {
             };
 
         if let Ok(cli) = AppCli::try_parse_from(normalized) {
-            return process_app_command(cli.command)
+            return process_app_command(cli.command, cli.json)
                 .await
                 .inspect_err(|err| log::error!("Failed to process command: {err}"));
         }
@@ -50,7 +50,7 @@ impl SelfPipe {
                 Ok(None) => {}
                 Err(err) => return IpcResponse::Err(err.to_string()),
             },
-            AppMessage::Command(cmd) => match process_app_command(cmd).await {
+            AppMessage::Command(cmd) => match process_app_command(cmd, false).await {
                 Ok(Some(output)) => return IpcResponse::Data(output),
                 Ok(None) => {}
                 Err(err) => {
@@ -59,9 +59,7 @@ impl SelfPipe {
                 }
             },
             AppMessage::OpenUri(uri) => {
-                tokio::spawn(async move {
-                    process_uri(&uri).await.log_error();
-                });
+                log::warn!("Harbor Lite portable mode: ignoring OpenUri({uri})");
             }
             AppMessage::TrayChanged(event) => {
                 SystemTrayManager::handle_tray_event(event);

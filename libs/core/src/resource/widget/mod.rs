@@ -213,6 +213,10 @@ pub struct WidgetTriggerPayload {
     /// Popups triggered on [`TriggerSource::Hover`] stay open while the cursor is over it,
     /// the popup, or the gap between them.
     pub anchor_rect: Option<Rect>,
+    /// Native window identity of the caller widget that invoked `trigger_widget` (used to avoid
+    /// focus-loss vs repeat-click toggle races, #2148).
+    #[serde(default)]
+    pub caller_window_id: Option<crate::system_state::WindowIdentity>,
     /// Custom arguments to be used by the widget receiving the trigger.
     /// this can be anything, and depends on the widget to evaluate them.
     pub custom_args: Option<HashMap<String, TsUnknown>>,
@@ -229,6 +233,7 @@ impl WidgetTriggerPayload {
             align_y: None,
             source: None,
             anchor_rect: None,
+            caller_window_id: None,
             custom_args: None,
         }
     }

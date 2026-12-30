@@ -6,7 +6,6 @@ use std::sync::{
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
-        DataExchange::AddClipboardFormatListener,
         Power::RegisterSuspendResumeNotification,
         RemoteDesktop::{NOTIFY_FOR_ALL_SESSIONS, WTSRegisterSessionNotification},
     },
@@ -19,8 +18,8 @@ use windows::Win32::{
             ChangeWindowMessageFilterEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE,
             DefWindowProcW, DispatchMessageW, GetMessageW, MSG, MSGFLT_ALLOW, PostQuitMessage,
             RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW, TranslateMessage,
-            WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY,
-            WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+            WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_WTSSESSION_CHANGE, WNDCLASSW,
+            WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
         },
     },
 };
@@ -109,19 +108,8 @@ impl BgWindowProc {
             // This is critical for pausing background threads when session is not interactive
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_ALL_SESSIONS)?;
 
-            // Register to receive WM_CLIPBOARDUPDATE whenever the clipboard content
-            // changes. This is the reliable, package-identity-independent way to detect
-            // clipboard changes; the WinRT `Clipboard.ContentChanged` event does not
-            // fire for unpackaged Win32 apps like this one.
-            //
-            // If this process ever runs elevated, UIPI blocks WM_CLIPBOARDUPDATE from
-            // lower-integrity processes (e.g. a normal copy in Notepad) unless we
-            // explicitly allow it through the message filter.
-            match AddClipboardFormatListener(hwnd) {
-                Ok(()) => log::debug!("[event_window] registered clipboard format listener"),
-                Err(e) => log::error!("[event_window] AddClipboardFormatListener failed: {e}"),
-            }
-            ChangeWindowMessageFilterEx(hwnd, WM_CLIPBOARDUPDATE, MSGFLT_ALLOW, None).log_error();
+            // Harbor Lite: clipboard is hard-stripped, so do not register an OS-wide
+            // clipboard format listener (`AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`).
 
             // Explorer broadcasts TaskbarCreated when it restarts, and it normally runs
             // unelevated even when Seelen is elevated, so UIPI must let it through.
@@ -164,13 +152,20 @@ impl BgWindowProc {
 
         let previous = session::set_interactive(is_interactive);
         if !previous && is_interactive {
-            // reload all pods webviews on session resume
+            // Reload all pod webviews on session resume. Collect handles while locked and
+            // execute WebView2 reload() after dropping TracedMutex locks to avoid deadlocks.
             std::thread::spawn(move || {
+                let mut webviews = Vec::new();
                 WIDGET_MANAGER.deployments.for_each(|(_, deployment)| {
                     deployment.pods.for_each(|(_, pod)| {
-                        pod.soft_restart();
+                        if let Some(webview) = pod.soft_restart() {
+                            webviews.push(webview);
+                        }
                     });
                 });
+                for webview in webviews {
+                    webview.reload().log_error();
+                }
             });
         }
     }

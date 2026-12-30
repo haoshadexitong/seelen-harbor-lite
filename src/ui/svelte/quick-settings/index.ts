@@ -9,6 +9,8 @@ const root = document.getElementById("root")!;
 const widget = Widget.getCurrent();
 await widget.init({
   autoSizeByContent: root,
+  // Harbor Lite: keep Quick Settings pre-warmed and resident in memory (~50ms instant open).
+  closeOnHide: false,
 });
 
 mount(App, {

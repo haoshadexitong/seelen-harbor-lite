@@ -19,10 +19,20 @@
     });
   }
 
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && Widget.getCurrent().visible) {
+      event.preventDefault();
+      Widget.getCurrent().hide();
+    }
+  }
+
   $effect(() => {
-    Widget.getCurrent().ready();
+    // Harbor Lite: pre-warm silently on boot without popping open on screen.
+    Widget.getCurrent().ready({ show: false });
   });
 </script>
+
+<svelte:window onkeydown={handleKeydown} />
 
 <div class={["slu-std-popover", "quick-settings"]}>
   <RadioButtons />

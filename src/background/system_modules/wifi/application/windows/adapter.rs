@@ -11,7 +11,7 @@ use windows::{
     Devices::WiFi::WiFiAdapter,
     Foundation::TypedEventHandler,
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{ERROR_ACCESS_DENIED, HANDLE},
         NetworkManagement::WiFi::{
             DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_80211_SHARED_KEY, DOT11_AUTH_ALGO_OWE,
             DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA,
@@ -312,6 +312,12 @@ pub fn scan_bss_list(handle: HANDLE, iface_guid: &windows_core::GUID) -> Result<
             None,
             &mut bss_list_ptr,
         );
+        if err == ERROR_ACCESS_DENIED.0 {
+            log::debug!(
+                "WlanGetNetworkBssList returned ERROR_ACCESS_DENIED (Win11 Location privacy); skipping BSS list"
+            );
+            return Ok(Vec::new());
+        }
         if err != 0 || bss_list_ptr.is_null() {
             return Err(format!("WlanGetNetworkBssList failed: {err}").into());
         }

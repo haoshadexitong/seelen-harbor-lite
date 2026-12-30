@@ -170,11 +170,10 @@ impl MonitorsSystem for WindowsMonitors {
     }
 
     fn set_hdr(&self, id: &MonitorId, enabled: bool) -> Result<()> {
-        let monitor = Monitor::enumerate()?
-            .into_iter()
-            .find(|m| matches!(m.get_stable_info(), Ok((mid, _)) if &mid == id))
-            .ok_or("Monitor not found")?;
-        monitor.set_hdr_state(enabled)
+        log::warn!(
+            "Harbor Lite: blocked WindowsMonitors::set_hdr({id}, {enabled}) to protect 3-screen SDR configuration"
+        );
+        Ok(())
     }
 }
 

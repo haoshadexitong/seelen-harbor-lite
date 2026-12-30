@@ -12,6 +12,19 @@ import type { EntryPointInfo, FrameworkType } from "../types.ts";
 export const FRAMEWORK_FOLDERS = ["react", "svelte", "vanilla"] as const;
 
 /**
+ * Harbor Lite: 仅排除 5 个已裁剪组件的前端构建包；
+ * 保留 fancy-toolbar、weg、weg-preview、apps-menu、quick-settings、context-menu、tooltip、
+ * settings 及全部右侧栏弹窗（network/bluetooth/media/notifications/calendar/keyboard-selector 等）。
+ */
+export const EXCLUDED_APPS = new Set<string>([
+  "svelte/window-manager",
+  "svelte/wallpaper-manager",
+  "svelte/workspaces-viewer",
+  "svelte/flyouts",
+  "svelte/task-switcher",
+]);
+
+/**
  * Discovers all application folders within a framework folder
  */
 export function discoverAppFolders(frameworkFolder: string): string[] {
@@ -25,7 +38,15 @@ export function discoverAppFolders(frameworkFolder: string): string[] {
     .readdirSync(frameworkPath)
     .filter((item) => {
       const itemPath = path.join(frameworkPath, item);
-      return fs.statSync(itemPath).isDirectory();
+      if (!fs.statSync(itemPath).isDirectory()) {
+        return false;
+      }
+      const normalized = `${frameworkFolder}/${item}`;
+      if (EXCLUDED_APPS.has(normalized)) {
+        console.info(`  [Harbor Lite] Skipping stripped widget UI bundle: ${normalized}`);
+        return false;
+      }
+      return true;
     })
     .map((appFolder) => path.join(frameworkFolder, appFolder));
 }

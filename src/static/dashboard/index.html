@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; img-src 'self' data:; font-src 'self'; object-src 'none';" />
+  <title>Harbor Lite v3 — 本地诊断与接口控制台</title>
+  <style>
+    :root {
+      --bg: #080e1a;
+      --bg-grad-1: rgba(56, 139, 253, 0.14);
+      --bg-grad-2: rgba(52, 211, 153, 0.08);
+      --surface: rgba(17, 25, 42, 0.82);
+      --surface-hi: rgba(24, 35, 58, 0.92);
+      --border: rgba(183, 220, 255, 0.14);
+      --border-hi: rgba(183, 220, 255, 0.30);
+      --text: #e6eefb;
+      --muted: #8ea1bf;
+      --accent: #b7dcff;
+      --accent-strong: #60a5fa;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+      --sans: "Segoe UI Variable", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background:
+        radial-gradient(900px 420px at 12% -8%, var(--bg-grad-1), transparent 65%),
+        radial-gradient(760px 380px at 88% 0%, var(--bg-grad-2), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    .wrap {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 20px 22px 42px;
+    }
+
+    header.topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 18px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      backdrop-filter: blur(16px);
+      margin-bottom: 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #3b82f6, #06b6d4);
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      color: #06101f;
+      font-family: var(--mono);
+      letter-spacing: -0.5px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: 0.2px;
+    }
+    .brand .sub {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .toolbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: rgba(11, 18, 32, 0.7);
+      font-variant-numeric: tabular-nums;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+    .dot.err { background: var(--err); box-shadow: 0 0 8px var(--err); }
+
+    button, select, input {
+      font-family: inherit;
+      font-size: 12.5px;
+      color: var(--text);
+      background: rgba(15, 24, 42, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      outline: none;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:hover:not(:disabled), select:hover, input:focus {
+      border-color: var(--border-hi);
+      background: var(--surface-hi);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: rgba(96, 165, 250, 0.45);
+      color: var(--accent);
+    }
+    button.danger {
+      background: rgba(248, 113, 113, 0.14);
+      border-color: rgba(248, 113, 113, 0.35);
+      color: #fecaca;
+    }
+    button.sm {
+      padding: 3px 8px;
+      font-size: 11.5px;
+      border-radius: 6px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 14px 16px;
+      backdrop-filter: blur(14px);
+    }
+    .kpi-label {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .kpi-val {
+      font-size: 22px;
+      font-weight: 650;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.4px;
+    }
+    .kpi-meta {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .spark {
+      width: 100%;
+      height: 30px;
+      margin-top: 6px;
+      display: block;
+    }
+
+    .section-grid {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 980px) {
+      .section-grid { grid-template-columns: 1fr; }
+    }
+
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid rgba(183, 220, 255, 0.08);
+      vertical-align: middle;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    td.mono {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .tag {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+    }
+    .tag.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.1); }
+    .tag.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.35); background: rgba(251, 191, 36, 0.1); }
+    .tag.err { color: var(--err); border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.1); }
+    .tag.info { color: var(--accent); border-color: rgba(183, 220, 255, 0.3); background: rgba(96, 165, 250, 0.12); }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .token-box {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(9, 15, 28, 0.72);
+      border: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .token-box input {
+      flex: 1 1 220px;
+      font-family: var(--mono);
+    }
+
+    pre.json-out {
+      margin: 10px 0 0;
+      padding: 12px;
+      border-radius: 10px;
+      background: rgba(5, 9, 18, 0.9);
+      border: 1px solid rgba(183, 220, 255, 0.12);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #cfe3ff;
+      max-height: 360px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .ws-log {
+      margin-top: 10px;
+      max-height: 220px;
+      overflow: auto;
+      padding: 10px;
+      border-radius: 10px;
+      background: rgba(5, 9, 18, 0.9);
+      border: 1px solid rgba(183, 220, 255, 0.12);
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+    .ws-line {
+      padding: 3px 0;
+      border-bottom: 1px dashed rgba(183, 220, 255, 0.08);
+      word-break: break-all;
+    }
+
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .status-toast {
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--accent);
+    }
+    a.link {
+      color: var(--accent);
+      text-decoration: none;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    a.link:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">HL</div>
+        <div>
+          <h1>Harbor Lite v3 · 本地诊断与接口控制台</h1>
+          <div class="sub" id="subtitle">127.0.0.1:37075 · 100% 离线零外部依赖 · 只读默认开放 / 写操作令牌保护</div>
+        </div>
+      </div>
+
+      <div class="toolbar-controls">
+        <span class="pill" id="connPill"><span class="dot" id="connDot"></span><span id="connText">连接检测中...</span></span>
+        <span class="pill" id="uptimePill">PID — · 运行 —</span>
+        <label class="hint">刷新
+          <select id="refreshSelect" aria-label="自动刷新周期">
+            <option value="2000">2 秒</option>
+            <option value="5000" selected>5 秒</option>
+            <option value="0">手动</option>
+          </select>
+        </label>
+        <button class="primary" id="refreshBtn" type="button">立即刷新</button>
+        <a class="link" href="/api/v1/schema.json" target="_blank" rel="noopener">schema.json</a>
+      </div>
+    </header>
+
+    <!-- KPI 概览卡片 -->
+    <section class="kpi-grid" aria-label="运行指标概览">
+      <div class="card">
+        <div class="kpi-label"><span>Win32 句柄 (Handles)</span><span class="tag info" id="gdiUserTag">GDI/USER —</span></div>
+        <div class="kpi-val" id="kpiHandles">—</div>
+        <svg class="spark" id="handleSpark" viewBox="0 0 200 30" preserveAspectRatio="none" aria-label="句柄趋势"></svg>
+        <div class="kpi-meta" id="kpiThreads">线程 — · 采样 0 次</div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label"><span>宿主内存与 CPU</span><span class="tag info" id="previewsTag">预览 —</span></div>
+        <div class="kpi-val" id="kpiMem">—</div>
+        <div class="kpi-meta" id="kpiMemSub">WorkingSet — · CPU —</div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label"><span>显示拓扑与 SDR 护栏</span><span class="tag ok" id="sdrTag">SDR 检查中</span></div>
+        <div class="kpi-val" id="kpiMonitors">—</div>
+        <div class="kpi-meta" id="kpiThemeSub">性能模式 — · 主题 —</div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label"><span>原生三屏 Dock 锁定</span><span class="tag info" id="dockTag">—</span></div>
+        <div class="kpi-val" id="kpiDock">—</div>
+        <div class="kpi-meta" id="kpiDockSub">Dock 实例 —</div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="sm" data-dock-action="toggle" type="button">切换锁定</button>
+          <button class="sm" data-dock-action="lock" type="button">锁定</button>
+          <button class="sm" data-dock-action="unlock" type="button">解锁</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label"><span>托盘 PNG 与隔离健康</span><span class="tag ok" id="clipTag">剪贴板已裁剪</span></div>
+        <div class="kpi-val" id="kpiPngs">—</div>
+        <div class="kpi-meta" id="kpiIsolationSub">裁剪模块 11 · 服务 —</div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label"><span>日志与 Keep-Alive 池</span><span class="tag ok" id="logTag">0 WARN / 0 ERR</span></div>
+        <div class="kpi-val" id="kpiWidgets">—</div>
+        <div class="kpi-meta" id="kpiPoolSub">LRU 池 —</div>
+      </div>
+    </section>
+
+    <div class="section-grid">
+      <!-- 组件与 Keep-Alive LRU 表 -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">组件与 Keep-Alive LRU 池 (`/api/v1/widgets`)</h2>
+          <span class="hint" id="widgetSummary">共 0 项</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>组件 ID</th>
+                <th>状态</th>
+                <th>模式</th>
+                <th>HWND</th>
+                <th>写操作（需令牌）</th>
+              </tr>
+            </thead>
+            <tbody id="widgetsTbody">
+              <tr><td colspan="5" class="hint">正在读取组件列表...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 显示器与运行时配置 -->
+      <section class="card">
+        <div class="card-head">
+          <h2 class="card-title">显示器与声明式配置 (`harbor-lite.json`)</h2>
+          <button class="sm primary" id="reloadThemeBtn" type="button">重载主题 (POST)</button>
+        </div>
+        <div id="monitorsList" class="hint" style="margin-bottom:12px;">正在读取显示器信息...</div>
+        <pre class="json-out" id="configPreview" style="max-height:220px;">{}</pre>
+      </section>
+    </div>
+
+    <!-- 交互式本地 API Playground -->
+    <section class="card" style="margin-bottom:16px;">
+      <div class="card-head">
+        <h2 class="card-title">交互式本地 API Playground (`http://127.0.0.1:37075`)</h2>
+        <span class="status-toast" id="apiMeta">点击任意接口查看实时 JSON 响应</span>
+      </div>
+
+      <div class="token-box">
+        <span class="hint">写操作 Bearer Token（仅存当前页面内存，绝不写入本地存储）：</span>
+        <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 %LOCALAPPDATA%\com.harbor.seelen-lite\api.token 内容（只读 GET 无需填写）" />
+        <button class="sm" id="clearTokenBtn" type="button">清空令牌</button>
+      </div>
+
+      <div class="btn-row" style="margin-bottom:8px;">
+        <button class="primary sm" data-get="/api/v1/health" type="button">GET /api/v1/health</button>
+        <button class="primary sm" data-get="/api/v1/state" type="button">GET /api/v1/state</button>
+        <button class="primary sm" data-get="/api/v1/widgets" type="button">GET /api/v1/widgets</button>
+        <button class="primary sm" data-get="/api/v1/dock" type="button">GET /api/v1/dock</button>
+        <button class="primary sm" data-get="/api/v1/perf" type="button">GET /api/v1/perf</button>
+        <button class="primary sm" data-get="/api/v1/schema.json" type="button">GET /api/v1/schema.json</button>
+        <button class="sm" data-get="/ping" type="button">GET /ping</button>
+      </div>
+
+      <div class="btn-row" style="margin-bottom:6px;">
+        <button class="sm" id="copyCurlBtn" type="button">复制 curl 命令</button>
+        <button class="sm" id="copyPsBtn" type="button">复制 PowerShell 命令</button>
+      </div>
+
+      <pre class="json-out" id="apiOutput">// 选择上方只读 GET 或操作按钮以测试本地回环接口</pre>
+    </section>
+
+    <!-- 可选认证 WebSocket 事件流观测器 -->
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">实时 WebSocket 事件流 (`/api/v1/events`, 环形缓冲上限 200 条)</h2>
+        <div class="btn-row">
+          <input id="wsEventsInput" type="text" value="weg::dock-lock-changed,widget::debug-info-changed,system::monitors-changed" style="min-width:300px;font-family:var(--mono);" aria-label="订阅事件列表" />
+          <button class="sm primary" id="wsConnectBtn" type="button">连接 WS（需令牌）</button>
+          <button class="sm danger" id="wsDisconnectBtn" type="button" disabled>断开</button>
+          <button class="sm" id="wsClearBtn" type="button">清屏</button>
+        </div>
+      </div>
+      <div class="hint" id="wsStatus">未连接（填入上方 Bearer Token 后点击“连接 WS”即可实时监听事件流）</div>
+      <div class="ws-log" id="wsLog"></div>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const ORIGIN = window.location.origin && window.location.origin.startsWith("http")
+        ? window.location.origin
+        : "http://127.0.0.1:37075";
+      const WS_ORIGIN = ORIGIN.replace(/^http/, "ws");
+      const MAX_SPARK_POINTS = 30;
+      const MAX_WS_LINES = 200;
+
+      // 令牌仅保留在页面闭包内存中，绝不持久化到 localStorage / sessionStorage
+      let bearerToken = "";
+      let refreshTimer = null;
+      let handleHistory = [];
+      let lastEndpoint = "/api/v1/health";
+      let ws = null;
+      let wsLines = [];
+
+      const $ = (id) => document.getElementById(id);
+
+      function fmtBytesMB(bytes) {
+        if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "—";
+        return (bytes / 1048576).toFixed(1) + " MB";
+      }
+
+      function fmtUptime(sec) {
+        if (typeof sec !== "number" || !Number.isFinite(sec)) return "—";
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = Math.floor(sec % 60);
+        if (h > 0) return `${h}h ${m}m ${s}s`;
+        if (m > 0) return `${m}m ${s}s`;
+        return `${s}s`;
+      }
+
+      function fmtHex(n) {
+        if (typeof n !== "number" || !Number.isFinite(n) || n === 0) return "—";
+        return "0x" + n.toString(16).toUpperCase();
+      }
+
+      function escHtml(str) {
+        return String(str)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      }
+
+      function renderSparkline(values) {
+        const svg = $("handleSpark");
+        if (!values.length) {
+          svg.innerHTML = "";
+          return;
+        }
+        const min = Math.min(...values);
+        const max = Math.max(...values);
+        const span = Math.max(1, max - min);
+        const pts = values.map((v, idx) => {
+          const x = values.length === 1 ? 100 : (idx / (values.length - 1)) * 196 + 2;
+          const y = 26 - ((v - min) / span) * 22;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" ");
+        svg.innerHTML = `<polyline fill="none" stroke="#60a5fa" stroke-width="2" stroke-linejoin="round" points="${pts}" />`;
+      }
+
+      async function fetchJson(path, options = {}) {
+        const t0 = performance.now();
+        const res = await fetch(ORIGIN + path, { cache: "no-store", ...options });
+        const elapsedMs = (performance.now() - t0).toFixed(1);
+        const text = await res.text();
+        let data = text;
+        try {
+          data = JSON.parse(text);
+        } catch {}
+        return { ok: res.ok, status: res.status, elapsedMs, data };
+      }
+
+      function authHeaders() {
+        const headers = { "Content-Type": "application/json" };
+        if (bearerToken) {
+          headers["Authorization"] = "Bearer " + bearerToken;
+        }
+        return headers;
+      }
+
+      function showApiResult(label, result) {
+        $("apiMeta").textContent = `${label} → HTTP ${result.status} · ${result.elapsedMs} ms`;
+        $("apiOutput").textContent = typeof result.data === "string"
+          ? result.data
+          : JSON.stringify(result.data, null, 2);
+      }
+
+      async function runGet(path) {
+        lastEndpoint = path;
+        try {
+          const result = await fetchJson(path);
+          showApiResult(`GET ${path}`, result);
+        } catch (err) {
+          $("apiMeta").textContent = `GET ${path} → 请求失败`;
+          $("apiOutput").textContent = String(err);
+        }
+      }
+
+      async function runPost(path, body) {
+        if (!bearerToken) {
+          $("apiMeta").textContent = `POST ${path} 需要 Bearer Token（请先粘贴本地 api.token）`;
+          $("tokenInput").focus();
+          return;
+        }
+        try {
+          const result = await fetchJson(path, {
+            method: "POST",
+            headers: authHeaders(),
+            body: body ? JSON.stringify(body) : undefined,
+          });
+          showApiResult(`POST ${path}`, result);
+          if (result.ok) {
+            setTimeout(refreshAll, 250);
+          }
+        } catch (err) {
+          $("apiMeta").textContent = `POST ${path} → 请求失败`;
+          $("apiOutput").textContent = String(err);
+        }
+      }
+
+      function setConnState(state, label) {
+        $("connDot").className = "dot " + state;
+        $("connText").textContent = label;
+      }
+
+      function updateDashboard(health, perf, state, widgets, dock) {
+        setConnState("ok", `在线 · ${health.edition || "v3"}`);
+        $("uptimePill").textContent = `PID ${health.pid ?? perf.pid ?? "—"} · 运行 ${fmtUptime(health.uptimeSec ?? perf.uptimeSec)}`;
+
+        // 1. Handles & Threads
+        const handles = perf.handleCount;
+        if (typeof handles === "number") {
+          handleHistory.push(handles);
+          if (handleHistory.length > MAX_SPARK_POINTS) handleHistory.shift();
+          renderSparkline(handleHistory);
+        }
+        $("kpiHandles").textContent = handles != null ? String(handles) : "—";
+        $("gdiUserTag").textContent = `GDI ${perf.gdiObjects ?? "—"} / USER ${perf.userObjects ?? "—"}`;
+        $("kpiThreads").textContent = `线程 ${perf.threadCount ?? "—"} · 采样 ${handleHistory.length} 次`;
+
+        // 2. Memory & CPU
+        $("kpiMem").textContent = fmtBytesMB(perf.privateBytes);
+        $("kpiMemSub").textContent = `WS ${fmtBytesMB(perf.workingSetBytes)} · CPU ${perf.cpuTimeMs != null ? (perf.cpuTimeMs / 1000).toFixed(1) + "s" : "—"}`;
+        $("previewsTag").textContent = perf.previewsPaused ? "预览已暂停" : "预览运行中";
+        $("previewsTag").className = "tag " + (perf.previewsPaused ? "ok" : "info");
+
+        // 3. Monitors & SDR
+        const mons = Array.isArray(state.monitors) ? state.monitors : [];
+        const hdrOn = mons.some((m) => m.hdr === true);
+        $("kpiMonitors").textContent = `${mons.length} 屏`;
+        $("sdrTag").textContent = hdrOn ? "检测到 HDR 开启" : "全屏 SDR 安全";
+        $("sdrTag").className = "tag " + (hdrOn ? "err" : "ok");
+        const themes = Array.isArray(state.activeThemes) ? state.activeThemes.join(", ") : "—";
+        $("kpiThemeSub").textContent = `性能 ${state.performanceMode || "—"} · ${themes}`;
+
+        $("monitorsList").innerHTML = mons.length
+          ? mons.map((m) => {
+              const r = m.rect || {};
+              const w = (r.right ?? 0) - (r.left ?? 0);
+              const h = (r.bottom ?? 0) - (r.top ?? 0);
+              const scale = m.scaleFactor ? `${Math.round(m.scaleFactor * 100)}%` : "—";
+              const hdrBadge = m.hdr === true ? '<span class="tag err">HDR</span>' : '<span class="tag ok">SDR</span>';
+              return `<div style="margin-bottom:6px;" class="mono">${escHtml(m.name || m.id)} · ${w}×${h} · ${scale} ${hdrBadge}</div>`;
+            }).join("")
+          : "未检测到显示器列表";
+
+        $("configPreview").textContent = JSON.stringify(state.config || {}, null, 2);
+
+        // 4. Dock
+        const locked = Boolean(dock.locked ?? health.dockLocked);
+        const pods = Array.isArray(dock.pods) ? dock.pods : [];
+        $("kpiDock").textContent = locked ? "已锁定隐藏" : "正常自动隐藏";
+        $("dockTag").textContent = locked ? "LOCKED" : "UNLOCKED";
+        $("dockTag").className = "tag " + (locked ? "info" : "ok");
+        $("kpiDockSub").textContent = `Dock 实例 ${pods.length} · HWND ${pods.map((p) => fmtHex(p.hwnd)).join(", ") || "—"}`;
+
+        // 5. PNG & Isolation
+        const pngs = health.tempRootPngCount;
+        $("kpiPngs").textContent = pngs != null ? `${pngs} PNG` : "—";
+        const clipExists = Boolean(health.clipboardHistoryExists);
+        $("clipTag").textContent = clipExists ? "存在剪贴板文件" : "剪贴板零残留";
+        $("clipTag").className = "tag " + (clipExists ? "err" : "ok");
+        $("kpiIsolationSub").textContent = `裁剪 ${health.strippedModulesCount ?? 11} 模块 · 服务 ${health.serviceRunning ? "在线" : "未运行"}`;
+
+        // 6. Stability & Keep-Alive Pool
+        const errs = health.logErrors ?? 0;
+        const warns = health.logWarns ?? 0;
+        $("logTag").textContent = `${warns} WARN / ${errs} ERR`;
+        $("logTag").className = "tag " + (errs > 0 ? "err" : warns > 0 ? "warn" : "ok");
+        $("kpiWidgets").textContent = `${health.widgetsReady ?? "—"} / ${health.widgetsTotal ?? "—"} Ready`;
+        const pool = perf.keepAlivePool || {};
+        const activePool = Array.isArray(pool.active) ? pool.active : [];
+        $("kpiPoolSub").textContent = `LRU 池 ${activePool.length}/${pool.max ?? "—"} · 常驻 ${health.keepAliveCount ?? activePool.length}`;
+
+        // Widgets Table
+        const wList = Array.isArray(widgets.widgets) ? widgets.widgets : [];
+        $("widgetSummary").textContent = `共 ${wList.length} 项`;
+        $("widgetsTbody").innerHTML = wList.length
+          ? wList.map((w) => {
+              const id = String(w.id || "");
+              const encoded = encodeURIComponent(id);
+              const statusCls = w.status === "Ready" ? "ok" : w.status === "Pending" ? "info" : "warn";
+              const modeTags = [
+                w.keepAlive ? '<span class="tag ok">KeepAlive</span>' : (w.lazy ? '<span class="tag info">Lazy</span>' : '<span class="tag">Eager</span>'),
+                w.preset ? `<span class="tag">${escHtml(w.preset)}</span>` : "",
+              ].join(" ");
+              return `<tr>
+                <td class="mono">${escHtml(id)}</td>
+                <td><span class="tag ${statusCls}">${escHtml(w.status || "—")}</span></td>
+                <td>${modeTags}</td>
+                <td class="mono">${fmtHex(w.hwnd)}</td>
+                <td>
+                  <div class="btn-row">
+                    <button class="sm" data-w-act="trigger" data-w-id="${encoded}" type="button">触发</button>
+                    <button class="sm" data-w-act="dismiss" data-w-id="${encoded}" type="button">收起</button>
+                    <button class="sm" data-w-act="reload" data-w-id="${encoded}" type="button">重载</button>
+                  </div>
+                </td>
+              </tr>`;
+            }).join("")
+          : '<tr><td colspan="5" class="hint">暂无组件记录</td></tr>';
+      }
+
+      async function refreshAll() {
+        try {
+          const [rHealth, rPerf, rState, rWidgets, rDock] = await Promise.all([
+            fetchJson("/api/v1/health"),
+            fetchJson("/api/v1/perf"),
+            fetchJson("/api/v1/state"),
+            fetchJson("/api/v1/widgets"),
+            fetchJson("/api/v1/dock"),
+          ]);
+          if (!rHealth.ok) {
+            setConnState("err", `HTTP ${rHealth.status}`);
+            return;
+          }
+          updateDashboard(
+            rHealth.data || {},
+            rPerf.ok ? (rPerf.data || {}) : {},
+            rState.ok ? (rState.data || {}) : {},
+            rWidgets.ok ? (rWidgets.data || {}) : {},
+            rDock.ok ? (rDock.data || {}) : {},
+          );
+        } catch {
+          setConnState("err", "离线 / 无法连接 127.0.0.1");
+        }
+      }
+
+      function scheduleRefresh() {
+        if (refreshTimer) {
+          clearInterval(refreshTimer);
+          refreshTimer = null;
+        }
+        const ms = Number($("refreshSelect").value);
+        if (ms > 0) {
+          refreshTimer = setInterval(refreshAll, ms);
+        }
+      }
+
+      function appendWsLine(text) {
+        const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        wsLines.push(`[${ts}] ${text}`);
+        if (wsLines.length > MAX_WS_LINES) {
+          wsLines = wsLines.slice(wsLines.length - MAX_WS_LINES);
+        }
+        const box = $("wsLog");
+        box.innerHTML = wsLines.map((line) => `<div class="ws-line">${escHtml(line)}</div>`).join("");
+        box.scrollTop = box.scrollHeight;
+      }
+
+      function disconnectWs() {
+        if (ws) {
+          try { ws.close(); } catch {}
+          ws = null;
+        }
+        $("wsConnectBtn").disabled = false;
+        $("wsDisconnectBtn").disabled = true;
+      }
+
+      function connectWs() {
+        if (!bearerToken) {
+          $("wsStatus").textContent = "连接事件流需要先在上方填入 Bearer Token";
+          $("tokenInput").focus();
+          return;
+        }
+        disconnectWs();
+        const events = ($("wsEventsInput").value || "").trim();
+        const qs = new URLSearchParams();
+        qs.set("token", bearerToken);
+        if (events) qs.set("events", events);
+
+        try {
+          ws = new WebSocket(`${WS_ORIGIN}/api/v1/events?${qs.toString()}`);
+          $("wsStatus").textContent = "正在连接 /api/v1/events ...";
+          $("wsConnectBtn").disabled = true;
+          $("wsDisconnectBtn").disabled = false;
+
+          ws.onopen = () => {
+            $("wsStatus").textContent = `已连接 /api/v1/events（订阅：${events || "手动"}）`;
+            appendWsLine("WS OPEN");
+          };
+          ws.onmessage = (ev) => {
+            appendWsLine(String(ev.data).slice(0, 600));
+          };
+          ws.onerror = () => {
+            $("wsStatus").textContent = "WebSocket 连接错误（请检查令牌是否正确）";
+          };
+          ws.onclose = (ev) => {
+            $("wsStatus").textContent = `WebSocket 已断开（code=${ev.code}）`;
+            ws = null;
+            $("wsConnectBtn").disabled = false;
+            $("wsDisconnectBtn").disabled = true;
+          };
+        } catch (err) {
+          $("wsStatus").textContent = "WebSocket 初始化失败: " + String(err);
+          disconnectWs();
+        }
+      }
+
+      // 绑定事件
+      $("refreshBtn").addEventListener("click", refreshAll);
+      $("refreshSelect").addEventListener("change", scheduleRefresh);
+      $("tokenInput").addEventListener("input", (e) => {
+        bearerToken = String(e.target.value || "").trim();
+      });
+      $("clearTokenBtn").addEventListener("click", () => {
+        bearerToken = "";
+        $("tokenInput").value = "";
+        disconnectWs();
+      });
+      $("reloadThemeBtn").addEventListener("click", () => runPost("/api/v1/theme/reload"));
+
+      document.querySelectorAll("[data-get]").forEach((btn) => {
+        btn.addEventListener("click", () => runGet(btn.getAttribute("data-get")));
+      });
+      document.querySelectorAll("[data-dock-action]").forEach((btn) => {
+        btn.addEventListener("click", () => runPost("/api/v1/dock/" + btn.getAttribute("data-dock-action")));
+      });
+      $("widgetsTbody").addEventListener("click", (e) => {
+        const target = e.target;
+        if (!(target instanceof HTMLButtonElement)) return;
+        const act = target.getAttribute("data-w-act");
+        const id = target.getAttribute("data-w-id");
+        if (act && id) {
+          runPost(`/api/v1/widgets/${id}/${act}`);
+        }
+      });
+
+      $("copyCurlBtn").addEventListener("click", () => {
+        const cmd = `curl -sS ${ORIGIN}${lastEndpoint}`;
+        navigator.clipboard?.writeText(cmd).then(() => {
+          $("apiMeta").textContent = `已复制: ${cmd}`;
+        }).catch(() => {});
+      });
+      $("copyPsBtn").addEventListener("click", () => {
+        const cmd = `Invoke-RestMethod "${ORIGIN}${lastEndpoint}" | ConvertTo-Json -Depth 6`;
+        navigator.clipboard?.writeText(cmd).then(() => {
+          $("apiMeta").textContent = `已复制 PowerShell 命令`;
+        }).catch(() => {});
+      });
+
+      $("wsConnectBtn").addEventListener("click", connectWs);
+      $("wsDisconnectBtn").addEventListener("click", disconnectWs);
+      $("wsClearBtn").addEventListener("click", () => {
+        wsLines = [];
+        $("wsLog").innerHTML = "";
+      });
+
+      window.addEventListener("beforeunload", () => {
+        bearerToken = "";
+        disconnectWs();
+      });
+
+      refreshAll();
+      runGet("/api/v1/health");
+      scheduleRefresh();
+    })();
+  </script>
+</body>
+</html>

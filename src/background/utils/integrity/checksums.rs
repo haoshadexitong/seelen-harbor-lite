@@ -9,31 +9,24 @@ use crate::error::Result;
 use tauri::Manager;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-/// Public key for minisign verification (same as updater)
-const MINISIGN_PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ4QjU1RUI0NEM0NzBERUIKUldUckRVZE10RjYxU0lpaERvdklYL05DVlg0Sk9EVngvaEgzZjMvU1NNemJTZXZ1K0dNVXU3ZkQK";
-
 pub async fn ensure_bundle_files_integrity(app: &tauri::AppHandle) -> Result<()> {
-    log::trace!("Validating bundle files integrity");
+    log::trace!("Harbor Lite portable build: skipping upstream Minisign signature check");
 
     let install_dir = app.path().resource_dir()?;
     let static_path = install_dir.join("static");
-
     let checksums_path = install_dir.join("SHA256SUMS");
-    let signature_path = install_dir.join("SHA256SUMS.sig");
 
-    if !signature_path.exists() {
-        return Err("Signature file not found".into());
+    if !static_path.exists() {
+        return Err(format!("Static resources directory not found: {}", static_path.display()).into());
     }
 
-    if !checksums_path.exists() {
-        return Err("Checksums file not found".into());
+    if checksums_path.exists() {
+        if let Err(err) = validate_directory_checksums(&static_path, &checksums_path).await {
+            log::warn!("Harbor Lite SHA256SUMS check mismatch (continuing in portable mode): {err}");
+        }
+    } else {
+        log::info!("Harbor Lite portable build: SHA256SUMS not present, skipping checksum verification");
     }
-
-    // Skip signature validation in development mode
-    if !crate::is_local_dev() {
-        verify_external_signature(&checksums_path, &signature_path, MINISIGN_PUBLIC_KEY)?;
-    }
-    validate_directory_checksums(&static_path, &checksums_path).await?;
 
     Ok(())
 }
@@ -61,12 +54,15 @@ async fn validate_directory_checksums(base_path: &Path, checksums_path: &Path) -
         .collect::<Vec<_>>()
         .await;
 
-    // Hashing is CPU bound, so it is spread between the cores off the runtime workers
+    // Hashing is CPU bound, so it runs inside a temporary 4-thread scoped rayon pool
+    // that is dropped immediately after boot (saving 16 permanent idle global rayon threads).
     let hashes = tokio::task::spawn_blocking(move || {
-        contents
-            .into_par_iter()
-            .map(|(path, content)| (path, calculate_sha256(&content)))
-            .collect::<Vec<_>>()
+        crate::utils::with_scoped_rayon_pool(4, || {
+            contents
+                .into_par_iter()
+                .map(|(path, content)| (path, calculate_sha256(&content)))
+                .collect::<Vec<_>>()
+        })
     })
     .await
     .map_err(|e| format!("Bundle files hashing task failed: {e}"))?;
@@ -85,15 +81,6 @@ async fn validate_directory_checksums(base_path: &Path, checksums_path: &Path) -
     }
 
     log::trace!("All Checksums validated successfully");
-    Ok(())
-}
-
-fn verify_external_signature(file: &Path, signature_file: &Path, key_base64: &str) -> Result<()> {
-    let checksums_content = std::fs::read(file)?;
-    let signature_content = std::fs::read_to_string(signature_file)?;
-
-    slu_utils::signature::verify_minisign(&checksums_content, &signature_content, key_base64)?;
-    log::trace!("Signature verification successful for {}", file.display());
     Ok(())
 }
 

@@ -1,9 +1,11 @@
+mod harbor_lite;
 pub mod settings;
 mod toolbar_items;
 mod weg_items;
 mod wm_layout;
 mod workspaces;
 
+pub use harbor_lite::*;
 pub use settings::*;
 pub use toolbar_items::*;
 pub use weg_items::*;

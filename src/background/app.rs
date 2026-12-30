@@ -1,7 +1,6 @@
 use slu_ipc::messages::SvcAction;
 use tauri::{AppHandle, Emitter, Wry};
 
-use seelen_core::state::shortcuts::resolve_shortcuts;
 use seelen_core::system_state::InstallInfo;
 
 use crate::{
@@ -13,14 +12,8 @@ use crate::{
     resources::RESOURCES,
     session::reemit_session,
     state::{AppSettings, FULL_STATE, initialize_user_resources_watcher},
-    system_modules::{
-        clipboard::init_clipboard_manager, start::StartMenuManager, user::reemit_user,
-    },
-    utils::discord::{start_discord_rpc, update_discord_rpc},
-    widgets::{
-        manager::WIDGET_MANAGER, popups::shortcut_conflicts::show_shortcut_conflict_popup,
-        weg::SeelenWeg,
-    },
+    system_modules::{start::StartMenuManager, user::reemit_user},
+    widgets::{manager::WIDGET_MANAGER, weg::SeelenWeg},
 };
 
 /// Tauri app handle
@@ -60,20 +53,14 @@ impl SeelenUI {
     pub async fn pre_start() -> Result<()> {
         Migrations::run_all()?;
 
-        let webview_check = tokio::task::spawn(async {
-            crate::measure!(
-                "Webview optimal state",
-                crate::utils::integrity::check_for_webview_optimal_state().await
-            )
-        });
-
+        // Harbor Lite: `validate_webview_runtime()` already verified WebView2 >= 110 in <1 ms.
+        // Skip the throwaway `check_for_webview_optimal_state()` probe window (~1.0-1.5 s cold)
+        // and move Start Menu indexing off the startup critical path (~2.0-5.7 s).
         crate::measure!("RESOURCES", RESOURCES.initialize().await);
-        crate::measure!("START_MENU", StartMenuManager::initialize().log_error());
         crate::measure!("APP SETTINGS", FULL_STATE.load());
 
-        if !webview_check.await.unwrap_or(false) {
-            return Err("Webview optimal state check failed".into());
-        }
+        crate::system_modules::start::ensure_bridge_registered();
+        StartMenuManager::initialize_in_background();
 
         FULL_STATE.rcu(|state| {
             let mut state = state.cloned();
@@ -98,39 +85,14 @@ impl SeelenUI {
         crate::widgets::webview::start_z_order_guard();
         crate::widgets::webview::listen_for_shell_restart();
 
-        std::thread::spawn(init_clipboard_manager);
-
-        start_discord_rpc()?;
-
+        // Harbor Lite: clipboard, drpc, seasonEvents, and global-shortcuts are hard-stripped.
         initialize_user_resources_watcher()?;
-
-        // Apply/restore seasonal events (e.g. Christmas) and keep them in sync.
-        crate::get_tokio_handle().spawn(crate::season_events::initialize());
-
-        let widgets = RESOURCES.widgets();
-        let widget_refs: Vec<_> = widgets.iter().map(|w| w.as_ref()).collect();
-        let (resolved, _) = resolve_shortcuts(&state.settings, &widget_refs);
-
-        if !crate::cli::shortcuts::SHORTCUTS_PAUSED.load(std::sync::atomic::Ordering::Acquire) {
-            ServicePipe::request(SvcAction::SetShortcuts(resolved))?;
-        }
 
         Ok(())
     }
 
     pub fn on_settings_change(state: &AppSettings) -> Result<()> {
-        update_discord_rpc(state.settings.drpc).log_error();
         rust_i18n::set_locale(state.locale());
-
-        let widgets = RESOURCES.widgets();
-        let widget_refs: Vec<_> = widgets.iter().map(|w| w.as_ref()).collect();
-        let (resolved, has_conflicts) = resolve_shortcuts(&state.settings, &widget_refs);
-        if has_conflicts {
-            show_shortcut_conflict_popup().log_error();
-        }
-        if !crate::cli::shortcuts::SHORTCUTS_PAUSED.load(std::sync::atomic::Ordering::Acquire) {
-            ServicePipe::request(SvcAction::SetShortcuts(resolved))?;
-        }
 
         let restore_result = if state.is_weg_enabled() {
             SeelenWeg::hide_native_taskbar();

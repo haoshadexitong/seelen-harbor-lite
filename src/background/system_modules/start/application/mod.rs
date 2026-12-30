@@ -70,6 +70,15 @@ impl StartMenuManager {
         Ok(())
     }
 
+    /// Loads start menu shortcuts and packaged apps asynchronously off the startup
+    /// critical path, then notifies subscribers (`@seelen/apps-menu` and `IconExtractor`).
+    pub fn initialize_in_background() {
+        crate::utils::spawn_named_thread("StartMenu Init", || {
+            crate::measure!("START_MENU", Self::initialize().log_error());
+            Self::send(StartMenuEvent::ItemsRefreshed);
+        });
+    }
+
     fn on_platform_event(event: StartMenuSysEvent) {
         match event {
             StartMenuSysEvent::ShortcutsChanged => {
@@ -91,10 +100,12 @@ impl StartMenuManager {
     /// The user and system folders are independent, so they are loaded at the same time.
     /// Everything is kept, duplicates are only dropped on [`Self::get_all`].
     fn load_shortcuts(&self) {
-        let (user, system) = rayon::join(
-            || self.platform.user_shortcuts(),
-            || self.platform.system_shortcuts(),
-        );
+        let (user, system) = crate::utils::with_scoped_rayon_pool(4, || {
+            rayon::join(
+                || self.platform.user_shortcuts(),
+                || self.platform.system_shortcuts(),
+            )
+        });
         self.user_menu.replace(user);
         self.system_menu.replace(system);
     }

@@ -107,7 +107,7 @@ export interface ReadyWidgetOptions {
   /**
    * If show the widget on Ready
    *
-   * @default !widget.lazy
+   * @default !widget.lazy && widget.preset !== "Popup"
    */
   show?: boolean;
 }

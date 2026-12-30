@@ -1,3 +1,27 @@
+> [!IMPORTANT]
+> ## Seelen Harbor Lite v3 (Modified Derivative of Seelen UI `v2.9.0`)
+>
+> **Harbor Lite** is an independent, ultra-lightweight, standalone portable fork of
+> [eythaann/Seelen-UI](https://github.com/eythaann/Seelen-UI) `v2.9.0` (upstream commit `35e17f0`),
+> modified on **2026-12-30** and licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**
+> — see [LICENSE](LICENSE). This project is an unofficial community derivative and is not affiliated with or endorsed by Seelen Inc.
+>
+> **中文说明**：本仓库（**Harbor Lite v3**）基于上游 [`eythaann/Seelen-UI`](https://github.com/eythaann/Seelen-UI) `v2.9.0`（提交 `35e17f0`）于 **2026-12-30** 二次开发，遵循 **`AGPL-3.0-or-later`** 开源协议（保留完整 [LICENSE](LICENSE) 与上游版权归属）。
+>
+> ### Highlights vs. Upstream Seelen UI v2.9.0
+> - **100% Isolated Portable Mode (`com.harbor.seelen-lite`)**: Separate `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`, Named Pipes (`harbor-lite*`), Taskbar Guard events, and credentials — zero collision with Microsoft Store Seelen UI.
+> - **11 Hard-Stripped Modules & Slim Binary (`29.46 MB`)**: Strips `window-manager`, `wallpaper-manager`, `workspaces-viewer`, `flyouts`, `task-switcher`, `global-shortcuts`, `clipboard` (no OS clipboard hook), `telemetry`, `updater`, `seasonEvents`, and `drpc`; prunes embedded icon/locale bundles.
+> - **Deep Runtime Efficiency**: RAII WinRT/audio session cleanup, single persistent TSF COM thread, shared non-recursive folder watcher, bounded thread pools, zero-drift shared WebView2 renderer, and zero-noise logging (`0 WARN / 0 ERROR`).
+> - **Instant Popups & Native Multi-Monitor Dock Lock**: Pinned keep-alive Quick Settings (`~49 ms` post-35s), configurable `PopupKeepAlivePool` LRU (`~33 ms` re-open), spatial `#2148` toggle guard + `Esc` dismiss, hard-removed HDR toggle, and race-free native Rust Dock locking.
+> - **Local-Only Automation & Offline Diagnostics**: Loopback `http://127.0.0.1:37075` REST/WS API (protected-DACL per-boot Bearer token for writes), offline zero-CDN `/dashboard`, structured `slu.exe --json` CLI, declarative `harbor-lite.json`, and PowerShell SDK (`harbor-lite-tools/HarborLite.psm1`).
+>
+> 📖 **Full Technical & API Handbook (中文)**: [HARBOR_LITE_README.md](HARBOR_LITE_README.md)  
+> 📊 **Head-to-Head Benchmark vs. Seelen UI v2.9.0**: [BENCHMARK_VS_SEELEN_UI.md](BENCHMARK_VS_SEELEN_UI.md) (`7.2×` faster Quick Settings, `5.9×–11.5×` faster popups, `-53.5%` host memory, `-42.1%` threads, `12/12` close modes vs `8/12`)
+
+---
+
+<!-- Upstream Seelen UI README preserved below for attribution -->
+
 <h1 align="center">
   <img src="src/static/icons/app/icon.svg" width="44" align="top" alt="Seelen UI Logo" />
   Seelen UI

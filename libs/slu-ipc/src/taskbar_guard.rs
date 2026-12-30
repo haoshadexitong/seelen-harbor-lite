@@ -10,8 +10,8 @@
 pub const HOOK_PROC: &str = "TaskbarGuardCallWndProc";
 
 /// Registered window message (`RegisterWindowMessageW`) that attaches the guard to a taskbar
-/// window. `wParam` is the Seelen UI process ID so the guard can fail open if Seelen exits.
-pub const ATTACH_MESSAGE: &str = "SeelenUI.TaskbarGuard.Attach";
+/// window. `wParam` is the Harbor Lite process ID so the guard can fail open if Harbor Lite exits.
+pub const ATTACH_MESSAGE: &str = "HarborLite.TaskbarGuard.Attach";
 
 /// Registered window message that detaches the guard from a taskbar window.
-pub const DETACH_MESSAGE: &str = "SeelenUI.TaskbarGuard.Detach";
+pub const DETACH_MESSAGE: &str = "HarborLite.TaskbarGuard.Detach";

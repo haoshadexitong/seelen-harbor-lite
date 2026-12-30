@@ -1,17 +1,71 @@
 mod application;
 mod domain;
 
-use std::sync::Once;
+use std::{
+    sync::{
+        LazyLock, Once,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
+use parking_lot::Mutex;
 use seelen_core::{
     handlers::SeelenEvent,
     system_state::{SysTrayIcon, SystrayIconAction},
 };
 
-use crate::{app::emit_to_webviews, error::Result};
+use crate::{app::emit_to_webviews, error::Result, get_tokio_handle};
 
 pub use self::application::SystemTrayManager;
 use self::domain::SystemTrayEvent;
+
+static LAST_TRAY_EMIT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static TRAY_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+fn tray_broadcast_throttle() -> Duration {
+    Duration::from_millis(crate::state::harbor_lite::get_config().tray_throttle_ms as u64)
+}
+
+fn emit_tray_changed_throttled() {
+    let throttle = tray_broadcast_throttle();
+    let wait_for = {
+        let mut last = LAST_TRAY_EMIT.lock();
+        let now = Instant::now();
+        match *last {
+            Some(prev) if now.duration_since(prev) < throttle => {
+                Some(throttle - now.duration_since(prev))
+            }
+            _ => {
+                *last = Some(now);
+                None
+            }
+        }
+    };
+
+    if let Some(delay) = wait_for {
+        if TRAY_FLUSH_SCHEDULED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            get_tokio_handle().spawn(async move {
+                tokio::time::sleep(delay).await;
+                TRAY_FLUSH_SCHEDULED.store(false, Ordering::Release);
+                *LAST_TRAY_EMIT.lock() = Some(Instant::now());
+                emit_to_webviews(
+                    SeelenEvent::SystemTrayChanged,
+                    SystemTrayManager::instance().icons(),
+                );
+            });
+        }
+        return;
+    }
+
+    emit_to_webviews(
+        SeelenEvent::SystemTrayChanged,
+        SystemTrayManager::instance().icons(),
+    );
+}
 
 /// Manager instance, bridging its events to the webviews on first access.
 fn get_manager() -> &'static SystemTrayManager {
@@ -19,10 +73,7 @@ fn get_manager() -> &'static SystemTrayManager {
     REGISTER.call_once(|| {
         SystemTrayManager::subscribe(|event| match event {
             SystemTrayEvent::Changed => {
-                emit_to_webviews(
-                    SeelenEvent::SystemTrayChanged,
-                    SystemTrayManager::instance().icons(),
-                );
+                emit_tray_changed_throttled();
             }
             // stored by the manager, nothing changes for the webviews
             SystemTrayEvent::VersionNegotiated { .. } => {}

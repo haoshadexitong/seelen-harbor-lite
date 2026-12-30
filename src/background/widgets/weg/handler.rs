@@ -98,4 +98,20 @@ impl crate::tauri_handlers::Handlers {
 
         Ok(count)
     }
+
+    pub fn weg_toggle_dock_lock() -> Result<bool> {
+        super::SeelenWeg::toggle_dock_lock()
+    }
+
+    pub fn weg_set_dock_lock(locked: bool) -> Result<bool> {
+        super::SeelenWeg::set_dock_locked(locked)
+    }
+
+    pub fn weg_get_dock_lock() -> bool {
+        super::SeelenWeg::is_dock_locked()
+    }
+
+    pub fn weg_get_dock_lock_status() -> bool {
+        super::SeelenWeg::is_dock_locked()
+    }
 }

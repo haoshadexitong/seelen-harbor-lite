@@ -237,7 +237,10 @@ pub fn extract_from_file(origin: &Path) -> Result<()> {
     log::trace!("Extracting icon for {file_name:?}");
 
     if origin_ext == "url" {
-        let image = get_icon_from_url_file(origin)?;
+        let image = match get_icon_from_url_file(origin) {
+            Ok(img) => img,
+            Err(_) => get_shell_icon(origin)?,
+        };
         gen_icon.is_aproximately_square = is_aproximately_a_square(&image);
         save_as_webp(
             &image,
@@ -254,9 +257,15 @@ pub fn extract_from_file(origin: &Path) -> Result<()> {
         umid = WindowsApi::get_file_umid(origin).ok();
         let has_custom_icon = WindowsApi::resolve_lnk_custom_icon_path(origin).is_ok();
 
-        if !has_custom_icon {
-            let (target, ..) = WindowsApi::resolve_lnk_target(origin)?;
-            extract_from_file(&target)?;
+        // Only redirect to the shortcut target when it resolves to an existing regular file.
+        // Folder, drive (`C:\`, `D:\`), and virtual CLSID (`此电脑.lnk`) shortcuts fall through
+        // to `get_shell_icon(origin)` so Windows returns the proper folder/drive/PC shell icon.
+        if !has_custom_icon
+            && let Ok((target, ..)) = WindowsApi::resolve_lnk_target(origin)
+            && !target.as_os_str().is_empty()
+            && target.is_file()
+            && extract_from_file(&target).is_ok()
+        {
             RESOURCES.add_system_icon_redirect(umid, origin, &target);
             return Ok(());
         }

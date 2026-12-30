@@ -84,10 +84,12 @@ impl StartMenuSystem for WindowsStartMenu {
             .into_iter()
             .collect();
 
-        Ok(packages
-            .into_par_iter()
-            .flat_map_iter(|package| process_package(&start_screen, &package))
-            .collect())
+        Ok(crate::utils::with_scoped_rayon_pool(4, || {
+            packages
+                .into_par_iter()
+                .flat_map_iter(|package| process_package(&start_screen, &package))
+                .collect()
+        }))
     }
 
     /// `Export-StartLayout` writes the pinned items to a json file, with the paths of the
@@ -198,10 +200,10 @@ fn user_items_path() -> PathBuf {
 /// Resolving each shortcut (lnk target, umid, toast activator) hits the shell, so it's done
 /// in parallel. The order of the files is preserved.
 fn load_shortcuts(folder: &Path) -> Vec<ShortcutEntry> {
-    crate::utils::collect_files(folder)
-        .into_par_iter()
-        .map(process_file)
-        .collect()
+    let files = crate::utils::collect_files(folder);
+    crate::utils::with_scoped_rayon_pool(4, || {
+        files.into_par_iter().map(process_file).collect()
+    })
 }
 
 /// Also keeps what the shortcut launches, used to drop duplicated shortcuts.

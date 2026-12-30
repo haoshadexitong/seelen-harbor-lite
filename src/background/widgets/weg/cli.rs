@@ -54,60 +54,77 @@ fn get_windows_for_item<'a>(
         .collect()
 }
 
-pub fn process(cmd: WegCli) -> Result<()> {
-    #[allow(irrefutable_let_patterns)]
-    if let WegCommand::ForegroundOrRunApp { index } = cmd.subcommand {
-        let weg_items = WEG_ITEMS_MANAGER.get();
-
-        let all_items: Vec<&WegItem> = weg_items
-            .left
-            .iter()
-            .chain(weg_items.center.iter())
-            .chain(weg_items.right.iter())
-            .filter(|item| matches!(item, WegItem::AppOrFile(_)))
-            .collect();
-
-        if all_items.len() <= index {
-            return Ok(());
+pub fn process(cmd: WegCli) -> Result<Option<String>> {
+    match cmd.subcommand {
+        WegCommand::ToggleLock => {
+            let locked = super::SeelenWeg::toggle_dock_lock()?;
+            return Ok(Some(if locked { "1" } else { "0" }.to_string()));
         }
+        WegCommand::Lock => {
+            super::SeelenWeg::set_dock_locked(true)?;
+            return Ok(Some("1".to_string()));
+        }
+        WegCommand::Unlock => {
+            super::SeelenWeg::set_dock_locked(false)?;
+            return Ok(Some("0".to_string()));
+        }
+        WegCommand::LockStatus => {
+            let locked = super::SeelenWeg::is_dock_locked();
+            return Ok(Some(if locked { "1" } else { "0" }.to_string()));
+        }
+        WegCommand::ForegroundOrRunApp { index } => {
+            let weg_items = WEG_ITEMS_MANAGER.get();
 
-        let WegItem::AppOrFile(inner_data) = all_items[index] else {
-            return Ok(());
-        };
-
-        let interactables = UserAppsManager::instance().interactable_windows.to_vec();
-        let windows = get_windows_for_item(inner_data, &interactables);
-
-        if windows.is_empty() {
-            let command = inner_data
-                .relaunch
-                .as_ref()
-                .map(|r| r.command.clone())
-                .unwrap_or_else(|| inner_data.path.to_string_lossy().to_string());
-            let args = inner_data
-                .relaunch
-                .as_ref()
-                .and_then(|r| r.args.as_ref())
-                .map(|a| a.to_string());
-            let working_dir = inner_data
-                .relaunch
-                .as_ref()
-                .and_then(|r| r.working_dir.clone());
-            shell::execute(&command, args.as_deref(), working_dir.as_deref(), false)?;
-        } else {
-            let focused = windows
+            let all_items: Vec<&WegItem> = weg_items
+                .left
                 .iter()
-                .find(|w| Window::from(w.id.handle).is_focused());
-            if let Some(w) = focused {
-                Window::from(w.id.handle).set_state_async(WindowState::Minimized)?;
-            } else if let Some(w) = windows.first() {
-                let window = Window::from(w.id.handle);
-                if window.is_window() {
-                    window.unminimize()?;
-                    window.focus()?;
+                .chain(weg_items.center.iter())
+                .chain(weg_items.right.iter())
+                .filter(|item| matches!(item, WegItem::AppOrFile(_)))
+                .collect();
+
+            if all_items.len() <= index {
+                return Ok(None);
+            }
+
+            let WegItem::AppOrFile(inner_data) = all_items[index] else {
+                return Ok(None);
+            };
+
+            let interactables = UserAppsManager::instance().interactable_windows.to_vec();
+            let windows = get_windows_for_item(inner_data, &interactables);
+
+            if windows.is_empty() {
+                let command = inner_data
+                    .relaunch
+                    .as_ref()
+                    .map(|r| r.command.clone())
+                    .unwrap_or_else(|| inner_data.path.to_string_lossy().to_string());
+                let args = inner_data
+                    .relaunch
+                    .as_ref()
+                    .and_then(|r| r.args.as_ref())
+                    .map(|a| a.to_string());
+                let working_dir = inner_data
+                    .relaunch
+                    .as_ref()
+                    .and_then(|r| r.working_dir.clone());
+                shell::execute(&command, args.as_deref(), working_dir.as_deref(), false)?;
+            } else {
+                let focused = windows
+                    .iter()
+                    .find(|w| Window::from(w.id.handle).is_focused());
+                if let Some(w) = focused {
+                    Window::from(w.id.handle).set_state_async(WindowState::Minimized)?;
+                } else if let Some(w) = windows.first() {
+                    let window = Window::from(w.id.handle);
+                    if window.is_window() {
+                        window.unminimize()?;
+                        window.focus()?;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(None)
 }

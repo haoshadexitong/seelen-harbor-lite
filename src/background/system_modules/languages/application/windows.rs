@@ -1,5 +1,5 @@
-use slu_utils::windows::{Com, WindowsString};
-use std::time::Duration;
+use slu_utils::windows::{Com, ComThread, WindowsString};
+use std::{sync::LazyLock, time::Duration};
 
 use seelen_core::system_state::{ImeState, KeyboardLayout, SystemLanguage};
 use windows::{
@@ -32,13 +32,14 @@ use winreg::{RegKey, enums::HKEY_LOCAL_MACHINE};
 
 use crate::{
     error::{AppError, Result},
+    platform::hook::{HookManager, WindowEvent},
     system_modules::languages::domain::{LanguagesSysEvent, LanguagesSystem},
     utils::spawn_named_thread,
     windows_api::WindowsApi,
 };
 
-/// How often the active input profile and IME state are checked, the OS doesn't notify them.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Idle fallback interval for IME/input-profile polling; window focus changes trigger an immediate check.
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 #[allow(clippy::upper_case_acronyms)]
 type LANGID = u16;
@@ -61,13 +62,20 @@ impl LanguagesSystem for WindowsLanguages {
     where
         F: Fn(LanguagesSysEvent) + Send + Sync + 'static,
     {
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        HookManager::subscribe(move |(event, _window)| {
+            if matches!(event, WindowEvent::Foregrounded | WindowEvent::Focused) {
+                let _ = wake_tx.try_send(());
+            }
+        });
+
         spawn_named_thread("Input Profile Monitor", move || {
             let mut hkl = Tsf::get_active_hkl();
             let mut active_tip = Tsf::get_active_tip().unwrap_or_default();
             let mut ime = Tsf::get_ime_state().unwrap_or_default();
 
             loop {
-                std::thread::sleep(POLL_INTERVAL);
+                let _ = wake_rx.recv_timeout(POLL_INTERVAL);
                 if !crate::platform::session::is_interactive() {
                     continue;
                 }
@@ -107,16 +115,36 @@ impl LanguagesSystem for WindowsLanguages {
     }
 }
 
+/// Persistent STA COM objects for Text Services Framework queries.
+/// Reusing one dedicated STA `ComThread` eliminates 3,600/hr short-lived thread + COM spawns.
+struct TsfComState {
+    profiles: ITfInputProcessorProfiles,
+    manager: ITfInputProcessorProfileMgr,
+}
+
+static TSF_COM: LazyLock<Result<ComThread<TsfComState, AppError>>> = LazyLock::new(|| {
+    ComThread::spawn("TSF COM", || {
+        let profiles: ITfInputProcessorProfiles =
+            Com::create_instance(&CLSID_TF_InputProcessorProfiles)?;
+        let manager: ITfInputProcessorProfileMgr =
+            Com::create_instance(&CLSID_TF_InputProcessorProfiles)?;
+        Ok(TsfComState { profiles, manager })
+    })
+});
+
 /// Text Services Framework (and legacy keyboard layout) helpers.
 struct Tsf;
 
 impl Tsf {
-    fn tsf_profiles() -> Result<ITfInputProcessorProfiles> {
-        Ok(Com::create_instance(&CLSID_TF_InputProcessorProfiles)?)
-    }
-
-    fn tsf_profile_mgr() -> Result<ITfInputProcessorProfileMgr> {
-        Ok(Com::create_instance(&CLSID_TF_InputProcessorProfiles)?)
+    fn with_com<T, F>(f: F) -> Result<T>
+    where
+        F: FnOnce(&mut TsfComState) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        match TSF_COM.as_ref() {
+            Ok(com) => com.call(f),
+            Err(err) => Err(format!("TSF COM thread unavailable: {err}").into()),
+        }
     }
 
     // active keyboard layout is set per thread, so we show the active layout for the foregrounded one.
@@ -126,12 +154,14 @@ impl Tsf {
         unsafe { GetKeyboardLayout(focused_thread) }
     }
 
-    fn _get_active_tip() -> Result<String> {
-        Com::run_with_context(|| {
-            let manager = Self::tsf_profile_mgr()?;
-
+    fn get_active_tip() -> Result<String> {
+        Self::with_com(|state| {
             let mut profile = Default::default();
-            unsafe { manager.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut profile)? };
+            unsafe {
+                state
+                    .manager
+                    .GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut profile)?
+            };
 
             let tip = if profile.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT {
                 let klid = Self::hkl_to_klid(profile.hkl.0 as _)?;
@@ -146,28 +176,10 @@ impl Tsf {
         })
     }
 
-    fn get_active_tip() -> Result<String> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::spawn(move || {
-            let tip = Self::_get_active_tip().unwrap_or_default();
-            let _ = tx.send(tip);
-        })
-        .join()
-        .ok();
-        Ok(rx.recv()?)
-    }
-
     // ── Language enumeration ─────────────────────────────────────────────────
 
     fn enum_langs() -> Result<Vec<SystemLanguage>> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send(Self::_enum_langs());
-        })
-        .join()
-        .ok();
-
-        rx.recv()?
+        Self::with_com(|state| Self::_enum_langs(&state.profiles, &state.manager))
     }
 
     fn get_ime_state() -> Result<ImeState> {
@@ -205,12 +217,12 @@ impl Tsf {
     /// The user language list still comes from the registry — it is the authoritative
     /// source written by Windows language settings. Per-language profile details
     /// (display names, types, active state) are resolved through TSF directly.
-    fn _enum_langs() -> Result<Vec<SystemLanguage>> {
-        Com::run_with_context(|| unsafe {
+    fn _enum_langs(
+        profiles: &ITfInputProcessorProfiles,
+        manager: &ITfInputProcessorProfileMgr,
+    ) -> Result<Vec<SystemLanguage>> {
+        unsafe {
             let mut languages = Vec::new();
-
-            let profiles = Self::tsf_profiles()?;
-            let manager = Self::tsf_profile_mgr()?;
 
             let mut lang_ids = std::ptr::null_mut::<LANGID>();
             let mut count = 0u32;
@@ -282,7 +294,7 @@ impl Tsf {
             Com::task_mem_free(lang_ids as _);
             // log::debug!("{:#?}", languages);
             Ok(languages)
-        })
+        }
     }
 
     fn get_klid_display_name(klid: &str) -> Result<String> {
@@ -331,7 +343,9 @@ impl Tsf {
     // ── Layout activation ────────────────────────────────────────────────────
 
     fn set_keyboard_layout(id: &str, handle: &str) -> Result<()> {
-        Com::run_with_context::<_, _, AppError>(|| unsafe {
+        let id = id.to_owned();
+        let handle = handle.to_owned();
+        Self::with_com(move |state| unsafe {
             let colon = handle.find(':').ok_or("invalid TSF tip: missing colon")?;
             let lang_id = u16::from_str_radix(&handle[..colon], 16)?;
             let rest = &handle[colon + 1..];
@@ -352,7 +366,7 @@ impl Tsf {
                     profile_guid,
                 )
             } else {
-                let hkl = usize::from_str_radix(id, 16)?;
+                let hkl = usize::from_str_radix(&id, 16)?;
                 (
                     TF_PROFILETYPE_KEYBOARDLAYOUT,
                     HKL(hkl as _),
@@ -361,30 +375,8 @@ impl Tsf {
                 )
             };
 
-            /* if profile_type == TF_PROFILETYPE_KEYBOARDLAYOUT {
-                let klid = WindowsString::from_str(rest);
-                let hkl = usize::from_str_radix(id, 16)?;
-
-                LoadKeyboardLayoutW(klid.as_pcwstr(), Default::default())?;
-
-                let foreground = WindowsApi::get_foreground_window();
-                WindowsApi::post_message(foreground, WM_INPUTLANGCHANGEREQUEST, 0, hkl as _)?;
-
-                ActivateKeyboardLayout(HKL(hkl as _), KLF_SETFORPROCESS)?;
-            } else {
-                Self::tsf_profiles()?.ChangeCurrentLanguage(lang_id)?;
-                Self::tsf_profile_mgr()?.ActivateProfile(
-                    profile_type,
-                    lang_id,
-                    &clsid,
-                    &profile_guid,
-                    hkl,
-                    TF_IPPMF_FORPROCESS | TF_IPPMF_FORSESSION,
-                )?;
-            } */
-
-            Self::tsf_profiles()?.ChangeCurrentLanguage(lang_id)?;
-            Self::tsf_profile_mgr()?.ActivateProfile(
+            state.profiles.ChangeCurrentLanguage(lang_id)?;
+            state.manager.ActivateProfile(
                 profile_type,
                 lang_id,
                 &clsid,
@@ -394,9 +386,7 @@ impl Tsf {
             )?;
 
             Ok(())
-        })?;
-
-        Ok(())
+        })
     }
 
     // ── Legacy HKL → KLID (active-profile detection for non-TSF layouts) ────

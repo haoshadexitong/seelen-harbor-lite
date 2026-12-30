@@ -24,9 +24,7 @@
 
 pub mod app_management;
 pub mod environment;
-pub mod hotkeys;
 pub mod lifecycle;
-pub mod native_wallpaper;
 pub mod startup;
 pub mod taskbar;
 pub mod window_positioning;

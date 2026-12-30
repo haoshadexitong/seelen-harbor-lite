@@ -19,7 +19,6 @@ mod system_modules;
 mod tauri_context;
 mod tauri_handlers;
 mod tauri_plugins;
-mod telemetry;
 mod utils;
 mod virtual_desktops;
 mod widgets;
@@ -36,14 +35,10 @@ use app::SeelenUI;
 use cli::{SelfPipe, ServicePipe, handle_console_client};
 use error::Result;
 use logger::SeelenLogger;
-use platform::info::{is_running_as_appx, was_installed_using_msix};
-use session::SessionManager;
 use slu_ipc::messages::SvcAction;
 use tauri_handlers::register_invoke_handler;
 use tauri_plugins::register_plugins;
-use utils::integrity::{
-    is_already_running, print_initial_information, restart_as_appx, warn_if_elevated,
-};
+use utils::integrity::{is_already_running, print_initial_information, warn_if_elevated};
 
 use crate::{app::get_app_handle, error::ResultLogExt, utils::constants::SEELEN_COMMON};
 
@@ -63,10 +58,22 @@ pub fn get_tokio_handle() -> &'static tokio::runtime::Handle {
         .expect("Tokio runtime was not initialized")
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
+    // Harbor Lite v3: bounded Tokio runtime (`worker_threads = 2`, `max_blocking_threads = 8`)
+    // instead of spawning 1 worker per logical CPU core (saves ~14 idle OS threads on 16-core hosts).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .thread_name("tokio-rt-worker")
+        .enable_all()
+        .build()
+        .expect("Failed to create Harbor Lite Tokio runtime");
+    runtime.block_on(async_main())
+}
+
+async fn async_main() -> std::process::ExitCode {
     if let Err(err) = SeelenLogger::init() {
-        let fallback = std::env::temp_dir().join("seelen-ui-logger-error.log");
+        let fallback = std::env::temp_dir().join("harbor-lite-logger-error.log");
         let _ = std::fs::write(&fallback, format!("Failed to initialize logger: {err:?}"));
         return std::process::ExitCode::from(1);
     }
@@ -78,12 +85,6 @@ async fn main() -> std::process::ExitCode {
 
     if is_already_running() {
         SelfPipe::request_open_settings().await.log_error();
-        return std::process::ExitCode::from(0);
-    }
-
-    if was_installed_using_msix() && !is_running_as_appx() {
-        log::info!("GUI was installed using MSIX, restarting as appx...");
-        restart_as_appx().log_error();
         return std::process::ExitCode::from(0);
     }
 
@@ -134,11 +135,8 @@ async fn setup(app_handle: &tauri::AppHandle<tauri::Wry>) -> Result<()> {
         ServicePipe::start_service().await?;
     }
 
-    // Pre-warm SessionManager early so its PasswordVault decryption (~1s) overlaps
-    // with the integrity checks instead of running during the startup critical path.
-    std::thread::spawn(|| {
-        let _ = SessionManager::instance();
-    });
+    // Harbor Lite: do not eagerly decrypt Windows PasswordVault on startup;
+    // SessionManager initializes lazily on demand using the isolated "HarborLite:auth" key.
 
     if let Err(err) = utils::integrity::validate_webview_runtime() {
         match err {
@@ -166,7 +164,7 @@ async fn setup(app_handle: &tauri::AppHandle<tauri::Wry>) -> Result<()> {
     SeelenUI::start().await?;
 
     warn_if_elevated(app_handle);
-    telemetry::start_telemetry();
+    // Harbor Lite: telemetry is hard-stripped (no outbound analytics).
     backups::infrastructure::start_backup_sync();
     Ok(())
 }
@@ -197,7 +195,9 @@ fn app_callback(_: &tauri::AppHandle<tauri::Wry>, event: tauri::RunEvent) {
             Some(code) => {
                 // if exit code is 0 it means that the app was closed by the user
                 if code == 0 {
-                    ServicePipe::request(SvcAction::Stop).log_error();
+                    // Blocking bounded IPC stop so slu-service observes EXITING=true
+                    // before seelen-ui tears down (eliminates exit race on clean shutdown).
+                    ServicePipe::request_sync(SvcAction::Stop).log_error();
                 }
             }
             // prevent close background on webview windows closing
@@ -205,7 +205,7 @@ fn app_callback(_: &tauri::AppHandle<tauri::Wry>, event: tauri::RunEvent) {
         },
         tauri::RunEvent::Exit => {
             crate::system_modules::app_previews::clear_native_previews();
-            log::info!("───────────────────── Exiting Seelen UI ─────────────────────");
+            log::info!("───────────────────── Exiting Harbor Lite ─────────────────────");
         }
         _ => {}
     }

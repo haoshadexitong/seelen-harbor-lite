@@ -9,9 +9,7 @@ use crate::{
     resources::ResourceManager,
     state::domain::StateEvent,
     utils::constants::SEELEN_COMMON,
-    widgets::{
-        manager::WIDGET_MANAGER, trigger_dialog_backend, window_manager::state_v2::WM_STATE,
-    },
+    widgets::{manager::WIDGET_MANAGER, trigger_dialog_backend},
 };
 
 use super::{AppSettings, StateManager};
@@ -23,7 +21,7 @@ impl AppSettings {
         });
         let change_result = SeelenUI::on_settings_change(self);
         WIDGET_MANAGER.reconcile().log_error();
-        WM_STATE.lock().on_settings_changed();
+        // Harbor Lite: window-manager is hard-stripped (never initialize WM_STATE).
         change_result
     }
 

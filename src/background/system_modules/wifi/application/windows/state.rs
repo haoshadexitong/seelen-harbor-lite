@@ -90,6 +90,16 @@ where
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Windows 11 24H2 blocks unpackaged Win32 apps from reading Wi-Fi BSSID/adapter details
+/// with `E_ACCESSDENIED` (`0x80070005`) / `ERROR_ACCESS_DENIED` (`5`) when Location permission
+/// is disabled. Treat this expected OS privacy restriction as debug noise instead of an error.
+fn is_access_denied_error(err: &crate::error::AppError) -> bool {
+    let msg = err.to_string();
+    msg.contains("0x80070005")
+        || msg.contains("E_ACCESSDENIED")
+        || msg.contains("failed: 5")
+}
+
 // ── WifiState ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -134,10 +144,17 @@ impl WifiState {
             .iter()
             .filter_map(|info| {
                 let id = info.Id().ok()?.to_string();
-                SluWifiAdapter::create(&id)
-                    .map_err(|e| log::error!("Failed to create SluWifiAdapter {id}: {e}"))
-                    .ok()
-                    .map(|a| (id, a))
+                match SluWifiAdapter::create(&id) {
+                    Ok(a) => Some((id, a)),
+                    Err(e) if is_access_denied_error(&e) => {
+                        log::debug!("Skipping WinRT SluWifiAdapter {id} (Location privacy access denied: {e})");
+                        None
+                    }
+                    Err(e) => {
+                        log::error!("Failed to create SluWifiAdapter {id}: {e}");
+                        None
+                    }
+                }
             })
             .collect();
 
@@ -157,10 +174,15 @@ impl WifiState {
 
     fn on_device_event(&self, event: DeviceEvent) -> Result<()> {
         match event {
-            DeviceEvent::Added(id) => {
-                let adapter = SluWifiAdapter::create(&id)?;
-                self.adapters.upsert(id, adapter);
-            }
+            DeviceEvent::Added(id) => match SluWifiAdapter::create(&id) {
+                Ok(adapter) => {
+                    self.adapters.upsert(id, adapter);
+                }
+                Err(e) if is_access_denied_error(&e) => {
+                    log::debug!("Skipping added WinRT SluWifiAdapter {id} (Location privacy access denied: {e})");
+                }
+                Err(e) => return Err(e),
+            },
             DeviceEvent::Removed(id) => {
                 self.adapters.remove(&id);
             }

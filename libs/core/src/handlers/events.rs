@@ -142,6 +142,7 @@ slu_events_declaration! {
     @queued()
     WegAddItem(WegItemData) as "weg::add-item",
     WegItemsChanged(WegItems) as "weg::items-changed",
+    WegDockLockChanged(bool) as "weg::dock-lock-changed",
 
     // Jump Lists
     JumpListsChanged as "jump-lists::changed",

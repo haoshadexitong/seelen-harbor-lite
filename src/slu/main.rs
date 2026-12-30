@@ -13,6 +13,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 #[tokio::main]
 async fn main() {
     let cli = AppCli::parse();
+    let json_mode = cli.json;
 
     if cli.verbose {
         println!("Received args: {:#?}", std::env::args().collect::<Vec<_>>());
@@ -20,7 +21,14 @@ async fn main() {
     }
 
     if let Err(err) = run(cli).await {
-        eprintln!("{err}");
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::json!({ "ok": false, "error": err.to_string() })
+            );
+        } else {
+            eprintln!("{err}");
+        }
         std::process::exit(1);
     }
 }

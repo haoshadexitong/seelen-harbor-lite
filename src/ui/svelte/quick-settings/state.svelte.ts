@@ -1,7 +1,13 @@
-import { invoke, SeelenCommand, SeelenEvent, Settings, subscribe } from "@seelen-ui/lib";
+import { invoke, SeelenCommand, SeelenEvent, Settings, subscribe, Widget } from "@seelen-ui/lib";
 import type { Hotspot, MediaDevice, PhysicalMonitor, RadioDevice } from "@seelen-ui/lib/types";
 import { lazyRune } from "libs/ui/svelte/utils";
 import { locale } from "./i18n/index.ts";
+
+const widget = Widget.getCurrent();
+const pauseWhenHidden = {
+  isVisible: () => widget.visible,
+  onVisibilityChange: (cb: (visible: boolean) => void) => widget.onVisibilityChange(cb),
+};
 
 const settings = lazyRune(() => Settings.getAsync());
 Settings.onChange((s) => (settings.value = s));
@@ -13,28 +19,39 @@ $effect.root(() => {
   });
 });
 
-// Initialize lazy signals
+// Initialize visibility-gated lazy signals (zero hidden DOM churn while pre-warmed)
 const mediaDevices = lazyRune(async () => {
   const [inputs, outputs] = await invoke(SeelenCommand.GetMediaDevices);
   return { inputs, outputs };
-});
+}, { pauseWhenHidden });
 subscribe(SeelenEvent.MediaDevices, ({ payload: [inputs, outputs] }) => {
-  mediaDevices.value = { inputs, outputs };
+  mediaDevices.setByPayload({ payload: { inputs, outputs } });
 });
 
-const radios = lazyRune(() => invoke(SeelenCommand.GetRadios));
+const radios = lazyRune(() => invoke(SeelenCommand.GetRadios), { pauseWhenHidden });
 subscribe(SeelenEvent.RadiosChanged, radios.setByPayload);
 
-const hotspot = lazyRune(() => invoke(SeelenCommand.GetNetworkHotspot));
+const hotspot = lazyRune(() => invoke(SeelenCommand.GetNetworkHotspot), { pauseWhenHidden });
 subscribe(SeelenEvent.NetworkHotspotChanged, hotspot.setByPayload);
 
-const monitors = lazyRune(() => invoke(SeelenCommand.SystemGetMonitors));
+const monitors = lazyRune(() => invoke(SeelenCommand.SystemGetMonitors), { pauseWhenHidden });
 subscribe(SeelenEvent.SystemMonitorsChanged, monitors.setByPayload);
 
-const darkMode = lazyRune(() => invoke(SeelenCommand.SystemGetDarkMode));
+const darkMode = lazyRune(() => invoke(SeelenCommand.SystemGetDarkMode), { pauseWhenHidden });
 subscribe(SeelenEvent.DarkModeChanged, darkMode.setByPayload);
 
 const nightLightEnabled = lazyRune(() => invoke(SeelenCommand.SystemGetNightLightEnabled));
+
+// Refresh Night Light status when reopening the pre-warmed panel (in case OS toggled it externally)
+widget.onVisibilityChange((visible) => {
+  if (visible) {
+    invoke(SeelenCommand.SystemGetNightLightEnabled)
+      .then((enabled) => {
+        nightLightEnabled.value = enabled;
+      })
+      .catch(console.error);
+  }
+});
 
 await Promise.all([
   mediaDevices.init(),

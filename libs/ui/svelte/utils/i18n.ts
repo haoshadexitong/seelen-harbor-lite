@@ -46,15 +46,27 @@ export const t = derived(
   (locale) => (key: string, vars?: Record<string, string>) => translate(locale, key, vars),
 );
 
-async function loadLocale(locale: string) {
+async function loadLocale(locale: string): Promise<string> {
   // If the locale is already loaded, don't load it again
   if (get(_messages)[locale]) {
-    return;
+    return locale;
   }
-  const res = await fetch(`./translations/${locale}.yml`);
-  const text = await res.text();
-  const messages = yaml.load(text) as Record<string, any>;
-  _messages.update((m) => ({ ...m, [locale]: messages }));
+  try {
+    const res = await fetch(`./translations/${locale}.yml`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const text = await res.text();
+    const messages = yaml.load(text) as Record<string, any>;
+    _messages.update((m) => ({ ...m, [locale]: messages }));
+    return locale;
+  } catch {
+    // Harbor Lite: 若切换到已裁剪的语言包，优雅回退至英文 en，不中断组件渲染
+    if (locale !== "en") {
+      return loadLocale("en");
+    }
+    return "en";
+  }
 }
 
 // Load the default locale in the background
@@ -66,8 +78,8 @@ export const locale = {
   },
 
   async set(newLocale: string) {
-    await loadLocale(newLocale);
-    _locale.set(newLocale);
+    const resolved = await loadLocale(newLocale);
+    _locale.set(resolved);
   },
 };
 

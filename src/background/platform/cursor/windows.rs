@@ -13,11 +13,17 @@ pub fn position() -> Result<Point> {
 pub fn start_tracking() {
     spawn_named_thread("MouseEventHook", || {
         let mut last_pos = Point::default();
-        let sleep_time = Duration::from_millis(100); // 10fps
+        let active_sleep = Duration::from_millis(100); // 10fps when subscribed
+        let idle_sleep = Duration::from_millis(250); // low-power idle when no webview listens
         loop {
             // Pause when session is not interactive to reduce CPU usage
             if !crate::platform::session::is_interactive() {
                 std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+
+            if !crate::server::events::EVENTS_HUB.has_listeners(SeelenEvent::GlobalMouseMove) {
+                std::thread::sleep(idle_sleep);
                 continue;
             }
 
@@ -27,7 +33,7 @@ pub fn start_tracking() {
                 emit_to_webviews(SeelenEvent::GlobalMouseMove, [pos.x, pos.y]);
                 last_pos = pos;
             }
-            std::thread::sleep(sleep_time);
+            std::thread::sleep(active_sleep);
         }
     });
 }

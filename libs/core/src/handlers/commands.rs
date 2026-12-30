@@ -396,6 +396,8 @@ slu_commands_declaration! {
         @fallible()
         state_request_wallpaper_addition(),
     StateGetPerformanceMode = state_get_performance_mode() -> PerformanceMode,
+    // Harbor Lite v3 declarative runtime configuration (`harbor-lite.json`).
+    GetHarborLiteConfig = get_harbor_lite_config() -> HarborLiteConfig,
     // Returns the seasonal event currently taking over the theme/wallpaper, if any.
     StateGetRunningSeasonEvent = get_running_season_event() -> Option<Event>,
 
@@ -405,6 +407,7 @@ slu_commands_declaration! {
         @fallible()
         debug_open_dev_tools(label: String),
     TriggerWidget =
+        @webview()
         @fallible()
         trigger_widget(payload: WidgetTriggerPayload),
     // Hides a popup widget and cancels its pending/in-progress triggers, without destroying its
@@ -577,6 +580,14 @@ slu_commands_declaration! {
         @webview()
         @fallible()
         weg_import_pinned_taskbar_items() -> usize,
+    WegToggleDockLock =
+        @fallible()
+        weg_toggle_dock_lock() -> bool,
+    WegSetDockLock =
+        @fallible()
+        weg_set_dock_lock(locked: bool) -> bool,
+    WegGetDockLock = weg_get_dock_lock() -> bool,
+    WegGetDockLockStatus = weg_get_dock_lock_status() -> bool,
     GetAppJumpList =
         @fallible()
         get_app_jump_list(

@@ -3,21 +3,55 @@ import Sandbox from "@nyariv/sandboxjs";
 /** Sandbox with `CanvasRenderingContext2D` whitelisted so sandboxed code can draw on a canvas. */
 function createCanvasSandbox(): Sandbox {
   const prototypeWhitelist = new Map(Sandbox.SAFE_PROTOTYPES);
-  prototypeWhitelist.set(CanvasRenderingContext2D, new Set());
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    prototypeWhitelist.set(CanvasRenderingContext2D, new Set());
+  }
   return new Sandbox({ prototypeWhitelist });
 }
 
 const SANDBOX = createCanvasSandbox();
 
+/**
+ * Harbor Lite v3: 有界 LRU 缓存（上限 128 条），避免 system-tray / harbor-resources /
+ * harbor-title 每次刷新模板时在 Button.svelte 中重复调用 SANDBOX.compile() 产生 V8 AST 堆漂移。
+ */
+export const SANDBOX_COMPILE_CACHE_MAX = 128;
+const compiledCache = new Map<string, SanboxedEval>();
+
 export type SanboxedEval = ReturnType<Sandbox["compile"]>;
 export function compileSandboxed(source?: string | null): SanboxedEval | null {
   if (!source) return null;
+
+  const cached = compiledCache.get(source);
+  if (cached) {
+    // 刷新 LRU 热度顺序
+    compiledCache.delete(source);
+    compiledCache.set(source, cached);
+    return cached;
+  }
+
   try {
-    return SANDBOX.compile(source, true);
+    const compiled = SANDBOX.compile(source, true);
+    if (compiledCache.size >= SANDBOX_COMPILE_CACHE_MAX) {
+      const oldestKey = compiledCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        compiledCache.delete(oldestKey);
+      }
+    }
+    compiledCache.set(source, compiled);
+    return compiled;
   } catch (e) {
     console.error("Error compiling code:", e);
     return null;
   }
+}
+
+export function getCompiledSandboxCacheSize(): number {
+  return compiledCache.size;
+}
+
+export function clearCompiledSandboxCache(): void {
+  compiledCache.clear();
 }
 
 export function evalSanboxed(executor: SanboxedEval | null, scope: Record<string, any>): unknown {

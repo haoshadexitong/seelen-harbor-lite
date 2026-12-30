@@ -23,7 +23,7 @@ use crate::{
     app::emit_to_webviews,
     error::{Result, ResultLogExt},
     state::FULL_STATE,
-    utils::{constants::SEELEN_COMMON, date_based_hex_id, lock_free::TracedMutex},
+    utils::{constants::SEELEN_COMMON, lock_free::TracedMutex},
 };
 
 pub static RESOURCES: LazyLock<Arc<ResourceManager>> =
@@ -58,9 +58,7 @@ impl ResourceManager {
             tokio::spawn(async move {
                 RESOURCES.load_all_of_type(ResourceKind::Widget, true).await.log_error()
             }),
-            tokio::spawn(async move {
-               RESOURCES.load_all_of_type(ResourceKind::Wallpaper, true).await.log_error()
-            }),
+            // Harbor Lite: wallpaper-manager is hard-stripped (skip loading wallpapers).
             tokio::spawn(async move {
                 RESOURCES.load_all_of_type(ResourceKind::IconPack, true).await.log_error()
             }),
@@ -92,6 +90,10 @@ impl ResourceManager {
             }
             ResourceKind::Widget => {
                 let mut widget = Widget::load(path).await?;
+                if crate::state::is_stripped_widget(&widget.id) {
+                    log::trace!("Harbor Lite: skipping stripped widget {}", widget.id);
+                    return Ok(None);
+                }
                 widget.metadata.internal.bundled =
                     path.starts_with(SEELEN_COMMON.bundled_widgets_path());
 
@@ -125,45 +127,8 @@ impl ResourceManager {
                 id
             }
             ResourceKind::Wallpaper => {
-                let path_is_file = tokio::fs::metadata(path)
-                    .await
-                    .map(|m| m.is_file())
-                    .unwrap_or(false);
-                if path_is_file {
-                    let Some(extension) = path.extension() else {
-                        return Err("Wallpaper has no extension".into());
-                    };
-
-                    let extension = extension.to_string_lossy().to_lowercase();
-                    if Wallpaper::SUPPORTED_IMAGES.contains(&extension.as_ref())
-                        || Wallpaper::SUPPORTED_VIDEOS.contains(&extension.as_ref())
-                    {
-                        let wallpaper = Wallpaper::create_from_file(
-                            path,
-                            &SEELEN_COMMON
-                                .user_wallpapers_path()
-                                .join(date_based_hex_id()),
-                            // copy if file is outside of user wallpapers (ex: Desktop)
-                            !path.starts_with(SEELEN_COMMON.user_wallpapers_path()),
-                        )
-                        .await?;
-                        let id = (*wallpaper.id).clone();
-                        self.wallpapers
-                            .upsert_async(wallpaper.id.clone(), Arc::new(wallpaper))
-                            .await;
-                        return Ok(Some(id));
-                    }
-                    return Ok(None);
-                }
-
-                let mut wallpaper = Wallpaper::load(path).await?;
-                wallpaper.metadata.internal.bundled =
-                    path.starts_with(SEELEN_COMMON.bundled_wallpapers_path());
-                let id = (*wallpaper.id).clone();
-                self.wallpapers
-                    .upsert_async(wallpaper.id.clone(), Arc::new(wallpaper))
-                    .await;
-                id
+                // Harbor Lite: wallpaper-manager is hard-stripped.
+                return Ok(None);
             }
             ResourceKind::IconPack => {
                 let is_system = path == SEELEN_COMMON.system_icon_pack_path();
@@ -262,10 +227,10 @@ impl ResourceManager {
                 SEELEN_COMMON.bundled_plugins_path().to_path_buf(),
                 SEELEN_COMMON.user_plugins_path().to_path_buf(),
             ],
-            ResourceKind::Wallpaper => vec![
-                SEELEN_COMMON.bundled_wallpapers_path().to_path_buf(),
-                SEELEN_COMMON.user_wallpapers_path().to_path_buf(),
-            ],
+            ResourceKind::Wallpaper => {
+                // Harbor Lite: wallpaper-manager is hard-stripped.
+                return Ok(Vec::new());
+            }
             ResourceKind::IconPack => vec![SEELEN_COMMON.user_icons_path().to_path_buf()],
             ResourceKind::SoundPack => vec![SEELEN_COMMON.user_sounds_path().to_path_buf()],
         };

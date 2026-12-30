@@ -1,4 +1,4 @@
-import { invoke, SeelenCommand, SeelenEvent, Settings, subscribe } from "@seelen-ui/lib";
+import { invoke, SeelenCommand, SeelenEvent, Settings, subscribe, Widget } from "@seelen-ui/lib";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { StartMenuItem, StartMenuLayoutItem, SystemSettingEntry } from "@seelen-ui/lib/types";
 import { lazyRune, persistentRune } from "libs/ui/svelte/utils";
@@ -21,14 +21,28 @@ subscribe(SeelenEvent.StartMenuItemsChanged, startMenuItems.setByPayload);
 
 await Promise.all([settings.init(), user.init(), monitors.init(), startMenuItems.init()]);
 
-// static per session, building the index can take a while so it is not awaited.
+// Harbor Lite v3: 推迟加载 1,153+ 条系统设置索引与私有图标字体，直到用户首次真正打开应用菜单，
+// 降低冷启动 CPU/内存争用并消除未打开应用菜单时的 ~1–2 MB 共享渲染器堆占用。
 let systemSettings = $state.raw<SystemSettingEntry[]>([]);
-invoke(SeelenCommand.SystemEnumSettings)
-  .then((entries) => {
-    registerGlyphFonts(entries);
-    systemSettings = entries;
-  })
-  .catch(console.error);
+let systemSettingsLoaded = false;
+function ensureSystemSettingsLoaded() {
+  if (systemSettingsLoaded) return;
+  systemSettingsLoaded = true;
+  invoke(SeelenCommand.SystemEnumSettings)
+    .then((entries) => {
+      registerGlyphFonts(entries);
+      systemSettings = entries;
+    })
+    .catch((err) => {
+      systemSettingsLoaded = false;
+      console.error(err);
+    });
+}
+Widget.getCurrent().onVisibilityChange((visible) => {
+  if (visible) {
+    ensureSystemSettingsLoaded();
+  }
+});
 
 /** Loads the private icon fonts of the Settings app, system fonts are already available. */
 function registerGlyphFonts(entries: SystemSettingEntry[]) {

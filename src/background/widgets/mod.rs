@@ -2,8 +2,8 @@ pub mod cli;
 pub mod loader;
 pub mod manager;
 pub mod permissions;
+pub mod popup_pool;
 pub mod popups;
-pub mod task_switcher;
 pub mod toolbar;
 pub mod wallpaper_manager;
 pub mod webview;
@@ -19,8 +19,8 @@ use seelen_core::{
     Rect,
     handlers::SeelenEvent,
     resource::{
-        Alignment, ResourceId, WidgetDebugInfo, WidgetId, WidgetInstanceMode, WidgetStatus,
-        WidgetTriggerPayload, context_menu::ContextMenu, dialog::Dialog,
+        Alignment, ResourceId, WidgetDebugInfo, WidgetId, WidgetInstanceMode, WidgetPreset,
+        WidgetStatus, WidgetTriggerPayload, context_menu::ContextMenu, dialog::Dialog,
     },
     system_state::{AppBarEdge, MonitorId, WindowHandle, WindowIdentity, ZOrder},
 };
@@ -111,6 +111,10 @@ fn trigger_widget_inner(
     {
         creation.execute();
     }
+
+    if widget.preset == WidgetPreset::Popup && widget.lazy {
+        popup_pool::touch_and_evict(&label.widget_id);
+    }
     Ok(())
 }
 
@@ -163,16 +167,24 @@ pub fn trigger_dialog_backend(dialog: Dialog) -> Result<()> {
     trigger_widget_inner(payload, None)
 }
 
+/// Triggers a widget from backend Rust code (no caller webview window).
+pub fn trigger_widget_internal(payload: WidgetTriggerPayload) -> Result<()> {
+    trigger_widget_inner(payload, None)
+}
+
+/// Dismisses a single-instance widget from backend Rust code (CLI / HTTP API).
+pub fn dismiss_widget_internal(id: WidgetId) -> Result<()> {
+    crate::tauri_handlers::Handlers::dismiss_widget(id, None, None)
+}
+
 pub fn show_settings() -> Result<()> {
-    crate::tauri_handlers::Handlers::trigger_widget(WidgetTriggerPayload::new(
-        "@seelen/settings".into(),
-    ))
+    trigger_widget_internal(WidgetTriggerPayload::new("@seelen/settings".into()))
 }
 
 pub fn show_settings_at(route: &str) -> Result<()> {
     let mut payload = WidgetTriggerPayload::new("@seelen/settings".into());
     payload.add_custom_arg("route", route);
-    crate::tauri_handlers::Handlers::trigger_widget(payload)
+    trigger_widget_internal(payload)
 }
 
 fn widget_data_dir(webview: &tauri::WebviewWindow) -> Result<PathBuf> {
@@ -253,7 +265,13 @@ impl crate::tauri_handlers::Handlers {
         })
     }
 
-    pub fn trigger_widget(payload: WidgetTriggerPayload) -> Result<()> {
+    pub fn trigger_widget(
+        webview: tauri::WebviewWindow,
+        mut payload: WidgetTriggerPayload,
+    ) -> Result<()> {
+        if payload.caller_window_id.is_none() {
+            payload.caller_window_id = webview::native_window(&webview).ok().map(|w| w.id());
+        }
         trigger_widget_inner(payload, None)
     }
 
@@ -343,7 +361,7 @@ impl crate::tauri_handlers::Handlers {
     pub fn show_start_menu() -> Result<()> {
         let guard = FULL_STATE.load();
         if guard.is_widget_enabled(&"@seelen/apps-menu".into()) {
-            Self::trigger_widget(WidgetTriggerPayload::new("@seelen/apps-menu".into()))?;
+            trigger_widget_internal(WidgetTriggerPayload::new("@seelen/apps-menu".into()))?;
             return Ok(());
         }
         shell::open_native_start_menu()

@@ -12,6 +12,12 @@ use crate::{app::emit_to_webviews, error::Result};
 
 pub use self::{application::StartMenuManager, domain::StartMenuEvent};
 
+/// Ensures the `StartMenuEvent::ItemsRefreshed -> SeelenEvent::StartMenuItemsChanged`
+/// webview bridge is registered before background indexing finishes.
+pub fn ensure_bridge_registered() {
+    let _ = get_manager();
+}
+
 /// Manager instance, bridging its events to the webviews on first access.
 fn get_manager() -> &'static StartMenuManager {
     static REGISTER: Once = Once::new();

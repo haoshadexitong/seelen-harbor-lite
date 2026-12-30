@@ -35,18 +35,35 @@ use crate::{
     },
 };
 
-/// Interval of the polling used when the change notifications are not available.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Fallback polling interval when unpackaged Win32 cannot register `NotificationChanged`.
+/// `WpnService` watches `wpndatabase.db-wal` and wakes this loop immediately on toast writes.
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 type EventCallback = Arc<dyn Fn(NotificationsSysEvent) + Send + Sync>;
+
+struct PollingHandle {
+    running: Arc<AtomicBool>,
+    wake_tx: crossbeam_channel::Sender<()>,
+    wpn_subscription: Option<String>,
+}
+
+impl Drop for PollingHandle {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        let _ = self.wake_tx.try_send(());
+        if let Some(sub_id) = self.wpn_subscription.take() {
+            crate::windows_api::wpn_service::WpnService::unsubscribe(&sub_id);
+        }
+    }
+}
 
 pub struct WindowsNotifications {
     manager: Option<ToastNotificationManagerForUser>,
     listener: Option<UserNotificationListener>,
     changed_token: Option<i64>,
     mode_changed_token: Option<i64>,
-    /// Stops the polling thread, if any.
-    polling: Option<Arc<AtomicBool>>,
+    /// Stops the WPN-driven polling thread, if any.
+    polling: Option<PollingHandle>,
 }
 
 // SAFETY: the WinRT objects are only used to call their methods and remove the event handlers
@@ -99,7 +116,19 @@ impl NotificationsSystem for WindowsNotifications {
         )) {
             Ok(token) => self.changed_token = Some(token),
             Err(error) => {
-                log::warn!("Failed to register winrt notification change handler: {error}");
+                // `UserNotificationListener::NotificationChanged` requires MSIX/APPX package
+                // identity and deterministically returns `E_NOTFOUND` (0x80070490) for
+                // unpackaged Win32 portable builds. Fall back to polling quietly at debug level.
+                if !crate::platform::info::is_running_as_appx()
+                    || error.code().0 as u32 == 0x80070490
+                {
+                    log::debug!(
+                        "WinRT notification change handler unavailable in unpackaged build ({error}); using {}s polling",
+                        POLL_INTERVAL.as_secs()
+                    );
+                } else {
+                    log::warn!("Failed to register winrt notification change handler: {error}");
+                }
                 // instead we poll the notifications
                 self.polling = Some(spawn_polling(on_event.clone())?);
             }
@@ -245,33 +274,47 @@ impl Drop for WindowsNotifications {
         if let (Some(manager), Some(token)) = (&self.manager, self.mode_changed_token.take()) {
             manager.RemoveNotificationModeChanged(token).log_error();
         }
-        if let Some(running) = self.polling.take() {
-            running.store(false, Ordering::Release);
-        }
+        self.polling.take();
     }
 }
 
-/// Polls the notifications list, reporting the added/removed ones.
-/// Returns the flag that keeps the thread running.
-fn spawn_polling(on_event: EventCallback) -> Result<Arc<AtomicBool>> {
+/// Event-driven + 30s fallback notification watcher for unpackaged Win32 builds.
+/// Subscribes to `WpnService` (`wpndatabase.db-wal` changes) for immediate wakeup while
+/// reusing a single `UserNotificationListener` across checks.
+fn spawn_polling(on_event: EventCallback) -> Result<PollingHandle> {
+    use crate::windows_api::wpn_service::{WpnService, WpnServiceEvent};
+
     let running = Arc::new(AtomicBool::new(true));
-    let mut known: HashSet<u32> = toast_ids(&UserNotificationListener::Current()?)?
-        .into_iter()
-        .collect();
+    let listener = UserNotificationListener::Current()?;
+    let mut known: HashSet<u32> = toast_ids(&listener)?.into_iter().collect();
+
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+    // Ensure WpnService's file watcher is active (best effort).
+    let wpn_subscription = if WpnService::instance().is_ok() {
+        let tx = wake_tx.clone();
+        Some(WpnService::subscribe(move |event| {
+            if matches!(event, WpnServiceEvent::NotificationsChanged) {
+                let _ = tx.try_send(());
+            }
+        }))
+    } else {
+        None
+    };
 
     let flag = running.clone();
     spawn_named_thread("Notification Manager", move || -> Result<()> {
+        // Re-acquire listener handle on the worker thread for safe apartment affinity.
+        let listener = UserNotificationListener::Current()?;
         while flag.load(Ordering::Acquire) {
-            std::thread::sleep(POLL_INTERVAL);
+            let _ = wake_rx.recv_timeout(POLL_INTERVAL);
+            if !flag.load(Ordering::Acquire) {
+                break;
+            }
             // Pause when session is not interactive to reduce CPU usage
             if !crate::platform::session::is_interactive() {
                 continue;
             }
-            let Some(current) = UserNotificationListener::Current()
-                .map_err(Into::into)
-                .and_then(|listener| toast_ids(&listener))
-                .ok_logged()
-            else {
+            let Some(current) = toast_ids(&listener).ok_logged() else {
                 continue;
             };
 
@@ -289,7 +332,12 @@ fn spawn_polling(on_event: EventCallback) -> Result<Arc<AtomicBool>> {
         }
         Ok(())
     });
-    Ok(running)
+
+    Ok(PollingHandle {
+        running,
+        wake_tx,
+        wpn_subscription,
+    })
 }
 
 fn toast_ids(listener: &UserNotificationListener) -> Result<Vec<u32>> {

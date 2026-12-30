@@ -6,9 +6,6 @@
   import type { IconName } from "libs/ui/icons";
   import { t } from "../i18n";
 
-  const hdrMonitors = $derived(state.monitors.filter((m) => m.hdr !== null && m.hdr !== undefined));
-  const hdrEnabled = $derived(hdrMonitors.length > 0 && hdrMonitors.every((m) => m.hdr));
-
   function getRadioIcon(kind: RadioDeviceKind): IconName {
     switch (kind) {
       case RadioDeviceKind.WiFi:
@@ -53,13 +50,6 @@
     });
   }
 
-  async function toggleHdr() {
-    const newState = !hdrEnabled;
-    await Promise.all(
-      hdrMonitors.map((monitor) => invoke(SeelenCommand.SetMonitorHdr, { id: monitor.id, state: newState })),
-    );
-  }
-
   async function toggleDarkMode() {
     await invoke(SeelenCommand.SystemSetDarkMode, { enabled: !state.darkMode });
   }
@@ -95,18 +85,6 @@
     >
       <Icon iconName="MdWifiTethering" />
       <span class="radio-button-label">{$t("hotspot")}</span>
-    </button>
-  {/if}
-
-  {#if hdrMonitors.length > 0}
-    <button
-      class="radio-button"
-      data-skin={hdrEnabled ? "solid" : "default"}
-      onclick={toggleHdr}
-      title={`${$t("hdr")} -${hdrEnabled ? $t("enabled") : $t("disabled")}`}
-    >
-      <Icon iconName="TbHdr" />
-      <span class="radio-button-label">{$t("hdr")}</span>
     </button>
   {/if}
 

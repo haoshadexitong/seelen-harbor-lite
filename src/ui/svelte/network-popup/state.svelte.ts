@@ -10,6 +10,10 @@ import { locale } from "./i18n/index.ts";
 import { lazyRune } from "libs/ui/svelte/utils/LazyRune.svelte.ts";
 
 let widget = Widget.getCurrent();
+const pauseWhenHidden = {
+  isVisible: () => widget.visible,
+  onVisibilityChange: (cb: (visible: boolean) => void) => widget.onVisibilityChange(cb),
+};
 
 const settings = lazyRune(() => Settings.getAsync());
 Settings.onChange((s) => (settings.value = s));
@@ -24,23 +28,35 @@ $effect.root(() => {
 });
 
 let wlanBssEntries = $state<WlanBssEntry[]>([]);
+let pendingWlanBss: WlanBssEntry[] | null = null;
 subscribe(SeelenEvent.NetworkWlanScanned, ({ payload }) => {
-  wlanBssEntries = payload;
+  if (widget.visible) {
+    pendingWlanBss = null;
+    wlanBssEntries = payload;
+  } else {
+    pendingWlanBss = payload;
+  }
+});
+widget.onVisibilityChange((visible) => {
+  if (visible && pendingWlanBss !== null) {
+    wlanBssEntries = pendingWlanBss;
+    pendingWlanBss = null;
+  }
 });
 
-let radios = lazyRune(() => invoke(SeelenCommand.GetRadios));
+let radios = lazyRune(() => invoke(SeelenCommand.GetRadios), { pauseWhenHidden });
 subscribe(SeelenEvent.RadiosChanged, radios.setByPayload);
 await radios.init();
 
-let hotspot = lazyRune(() => invoke(SeelenCommand.GetNetworkHotspot));
+let hotspot = lazyRune(() => invoke(SeelenCommand.GetNetworkHotspot), { pauseWhenHidden });
 subscribe(SeelenEvent.NetworkHotspotChanged, hotspot.setByPayload);
 await hotspot.init();
 
-let adapters = lazyRune(() => invoke(SeelenCommand.GetNetworkAdapters));
+let adapters = lazyRune(() => invoke(SeelenCommand.GetNetworkAdapters), { pauseWhenHidden });
 subscribe(SeelenEvent.NetworkAdapters, adapters.setByPayload);
 await adapters.init();
 
-let online = lazyRune(() => invoke(SeelenCommand.GetNetworkInternetConnection));
+let online = lazyRune(() => invoke(SeelenCommand.GetNetworkInternetConnection), { pauseWhenHidden });
 subscribe(SeelenEvent.NetworkInternetConnection, online.setByPayload);
 await online.init();
 

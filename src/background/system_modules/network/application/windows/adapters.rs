@@ -74,7 +74,7 @@ fn is_physical(adapter: &IP_ADAPTER_ADDRESSES_LH) -> bool {
     let physical = flags & IF_FLAG_HARDWARE_INTERFACE != 0
         && flags & IF_FLAG_CONNECTOR_PRESENT != 0
         && row.PhysicalMediumType != NdisPhysicalMediumBluetooth;
-    log::debug!(
+    log::trace!(
         "network adapter {:?}: flags={flags:#010b} medium={} physical={physical}",
         WindowsString::from(adapter.FriendlyName).to_string(),
         row.PhysicalMediumType.0,

@@ -60,7 +60,10 @@ impl crate::tauri_handlers::Handlers {
     }
 
     pub fn set_monitor_hdr(id: MonitorId, state: bool) -> Result<()> {
-        get_manager().set_hdr(&id, state)
+        log::warn!(
+            "Harbor Lite: ignoring set_monitor_hdr({id}, {state}) — all-display HDR toggling is hard-disabled"
+        );
+        Ok(())
     }
 
     pub fn set_monitor_brightness(id: MonitorId, brightness: u8) -> Result<()> {

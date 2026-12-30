@@ -7,7 +7,7 @@ use std::{
 };
 
 use seelen_core::{
-    resource::{Widget, WidgetInstanceMode, WidgetStatus},
+    resource::{Widget, WidgetId, WidgetInstanceMode, WidgetStatus},
     system_state::WindowHandle,
 };
 use tauri::{Emitter, Listener};
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     app::get_app_handle,
+    error::ResultLogExt,
     get_tokio_handle,
     resources::RESOURCES,
     state::FULL_STATE,
@@ -26,6 +27,7 @@ use crate::{
         manager::{GAME_MODE_ACTIVE, WIDGET_MANAGER},
         notify_widget_statuses_change,
         webview::{self, WidgetWebview},
+        weg::SeelenWeg,
     },
 };
 
@@ -64,8 +66,10 @@ impl WidgetDeployment {
         }
     }
 
-    /// Will revaluate all widget instances and remove or add them based on current user settings
-    pub fn reconcile(&self) {
+    /// Re-evaluates all widget instances and returns any evicted pods so the caller can drop
+    /// their WebView windows AFTER releasing `WIDGET_MANAGER.deployments`'s `TracedMutex`.
+    #[must_use]
+    pub fn reconcile(&self) -> Vec<WidgetPod> {
         match self.definition.instances {
             WidgetInstanceMode::Single => {
                 if self.pods.is_empty() {
@@ -73,6 +77,7 @@ impl WidgetDeployment {
                     let instance = WidgetPod::create(label, None, PodSource::Static);
                     self.pods.upsert(instance.label.clone(), instance);
                 }
+                Vec::new()
             }
             WidgetInstanceMode::Multiple => {
                 let nil_id = Uuid::nil();
@@ -86,8 +91,8 @@ impl WidgetDeployment {
                     .load()
                     .get_widget_instances_ids(&self.definition.id);
 
-                // Remove deleted static instances; runtime pods are never evicted by reconcile.
-                self.pods.retain(|(label, pod)| {
+                // Remove deleted static instances; drop them outside the registry locks.
+                let removed = self.pods.retain_and_collect(|(label, pod)| {
                     if matches!(pod.source, PodSource::Runtime) {
                         return true;
                     }
@@ -107,13 +112,14 @@ impl WidgetDeployment {
                         self.pods.upsert(instance.label.clone(), instance);
                     }
                 }
+                removed
             }
             WidgetInstanceMode::ReplicaByMonitor => {
                 let configs = FULL_STATE.load();
                 let connected_ids = MonitorManager::instance().get_cached_ids();
 
-                // Remove disabled or disconnected instances
-                self.pods.retain(|(label, _)| {
+                // Remove disabled or disconnected instances; drop them outside the registry locks.
+                let removed = self.pods.retain_and_collect(|(label, _)| {
                     let monitor_id = label.monitor_id.as_ref().expect("Missing monitor id");
                     connected_ids.contains(monitor_id)
                         && configs.is_widget_enable_on_monitor(&self.definition.id, monitor_id)
@@ -137,6 +143,7 @@ impl WidgetDeployment {
                     let instance = WidgetPod::create(label, None, PodSource::Static);
                     self.pods.upsert(instance.label.clone(), instance);
                 }
+                removed
             }
         }
     }
@@ -165,8 +172,9 @@ impl WidgetDeployment {
         self.pods.upsert(instance.label.clone(), instance);
     }
 
-    pub fn kill_pod(&self, label: &WidgetWebviewLabel) {
-        self.pods.remove(label);
+    #[must_use]
+    pub fn take_pod(&self, label: &WidgetWebviewLabel) -> Option<WidgetPod> {
+        self.pods.remove(label)
     }
 }
 
@@ -180,6 +188,7 @@ pub struct WidgetPod {
     owner_hwnd: Option<WindowHandle>,
 
     live: Arc<tokio::sync::Notify>,
+    liveness_event_id: Option<tauri::EventId>,
     liveness_prove_handle: Option<tokio::task::JoinHandle<()>>,
     memory_pressure_handle: Option<tokio::task::JoinHandle<()>>,
     retries: Arc<AtomicU8>,
@@ -199,6 +208,7 @@ impl WidgetPod {
             _status: WidgetStatus::Pending,
             owner_hwnd,
             live: Arc::new(tokio::sync::Notify::new()),
+            liveness_event_id: None,
             liveness_prove_handle: None,
             memory_pressure_handle: None,
             retries: Arc::new(AtomicU8::new(0)),
@@ -225,15 +235,24 @@ impl WidgetPod {
         self.window.is_some() && self.status() == &WidgetStatus::Ready
     }
 
-    pub fn soft_restart(&mut self) {
-        if self.window.is_none() {
-            // Pod was never started; leave it in Pending so run() can initialize it.
-            return;
-        }
+    pub fn is_visible(&self) -> bool {
+        self.window
+            .as_ref()
+            .and_then(|w| w.0.is_visible().ok())
+            .unwrap_or(false)
+    }
+
+    pub fn webview_handle(&self) -> Option<tauri::WebviewWindow> {
+        self.window.as_ref().map(|w| w.handle())
+    }
+
+    /// Marks the pod as restarting and returns a cloned webview handle so `reload()` executes
+    /// AFTER releasing both `WIDGET_MANAGER.deployments` and `deployment.pods` `TracedMutex` locks.
+    #[must_use]
+    pub fn soft_restart(&mut self) -> Option<tauri::WebviewWindow> {
+        let handle = self.window.as_ref()?.handle();
         self.set_status(WidgetStatus::Restarting);
-        if let Some(window) = &self.window {
-            window.reload();
-        }
+        Some(handle)
     }
 
     /// Marks the pod as being created. The webview itself is built by the returned
@@ -254,8 +273,9 @@ impl WidgetPod {
         })
     }
 
-    /// Returns whether the pod is ready to receive triggers.
-    fn attach(&mut self, window: WidgetWebview) -> bool {
+    /// Returns whether the pod is ready to receive triggers (and its native HWND if `@seelen/weg`
+    /// so Harbor Lite can immediately re-apply persisted 3-screen Dock lock outside locks).
+    fn attach(&mut self, window: WidgetWebview) -> (bool, Option<WindowHandle>) {
         self.window = Some(window);
         // The webview can report its status before it gets attached here.
         if self.status() == &WidgetStatus::Creating {
@@ -265,7 +285,10 @@ impl WidgetPod {
         }
         self.start_liveness_prove();
         self.start_memory_pressure_simulation();
-        self.is_ready()
+        let weg_hwnd = (self.label.widget_id == WidgetId::known_weg())
+            .then(|| self.hwnd())
+            .flatten();
+        (self.is_ready(), weg_hwnd)
     }
 
     fn start_memory_pressure_simulation(&mut self) {
@@ -286,10 +309,14 @@ impl WidgetPod {
 
     fn start_liveness_prove(&mut self) {
         if let Some(window) = &self.window {
+            if let Some(old_id) = self.liveness_event_id.take() {
+                window.0.unlisten(old_id);
+            }
             let live = self.live.clone();
-            window.0.listen("internal::liveness-pong", move |_event| {
+            let event_id = window.0.listen("internal::liveness-pong", move |_event| {
                 live.notify_waiters();
             });
+            self.liveness_event_id = Some(event_id);
         }
 
         let live = self.live.clone();
@@ -336,11 +363,19 @@ impl WidgetPod {
                         log::warn!("Liveness prove failed for {label} (attempt {}/{LIVENESS_PROVE_MAX_RETRIES}), reloading webview.", attempt + 1);
 
                         if attempt < LIVENESS_PROVE_MAX_RETRIES {
-                            WIDGET_MANAGER.deployments.get(&label.widget_id, |deployment| {
-                                deployment.pods.get(&label, |pod| {
-                                    pod.soft_restart();
-                                });
-                            });
+                            let reload_handle = WIDGET_MANAGER
+                                .deployments
+                                .get(&label.widget_id, |deployment| {
+                                    deployment
+                                        .pods
+                                        .get(&label, |pod| pod.soft_restart())
+                                        .flatten()
+                                })
+                                .flatten();
+                            // Execute WebView2 reload AFTER releasing TracedMutex locks.
+                            if let Some(webview) = reload_handle {
+                                webview.reload().log_error();
+                            }
                         } else {
                             log::error!("Liveness prove failed for {label} too many times, giving up.");
                             let lang = rust_i18n::locale();
@@ -371,6 +406,9 @@ impl WidgetPod {
 impl Drop for WidgetPod {
     fn drop(&mut self) {
         log::trace!(target: &self.label.decoded, "dropped");
+        if let (Some(event_id), Some(window)) = (self.liveness_event_id.take(), &self.window) {
+            window.0.unlisten(event_id);
+        }
         if let Some(handle) = self.liveness_prove_handle.take() {
             handle.abort();
         }
@@ -405,13 +443,19 @@ impl WebviewCreation {
         }
 
         let mut window = Some(window);
-        let ready = self.with_pod(|pod| pod.attach(window.take().expect("window already taken")));
+        let attach_result =
+            self.with_pod(|pod| pod.attach(window.take().expect("window already taken")));
         // The pod was removed or replaced while its webview was being built: the orphan
         // window is destroyed here, outside the registry locks.
         drop(window);
 
-        if ready == Some(true) {
-            flush_pending_trigger(&self.label);
+        if let Some((ready, weg_hwnd)) = attach_result {
+            if let Some(hwnd) = weg_hwnd {
+                SeelenWeg::apply_dock_lock_to_hwnd(hwnd);
+            }
+            if ready {
+                flush_pending_trigger(&self.label);
+            }
         }
     }
 
@@ -439,6 +483,7 @@ fn watch_destruction(window: &WidgetWebview, label: WidgetWebviewLabel, pod_id: 
             // APPLICATION_HANG_ENDTASK_HungThreadIsIdle crash.
             let label = label.clone();
             std::thread::spawn(move || {
+                let mut dropped_pods = Vec::new();
                 let creations = WIDGET_MANAGER
                     .deployments
                     .get(&label.widget_id, |deploy| {
@@ -450,17 +495,26 @@ fn watch_destruction(window: &WidgetWebview, label: WidgetWebviewLabel, pod_id: 
                         {
                             return Vec::new();
                         }
-                        deploy.kill_pod(&label);
-                        deploy.reconcile();
+                        if let Some(old_pod) = deploy.take_pod(&label) {
+                            dropped_pods.push(old_pod);
+                        }
+                        crate::widgets::popup_pool::remove(&label.widget_id);
+                        dropped_pods.extend(deploy.reconcile());
                         // suspend_all() destroys every widget when game mode starts; respawning
                         // here would bring them back on top of the game. resume_all() starts
                         // them again once game mode ends.
-                        if deploy.definition.lazy || GAME_MODE_ACTIVE.load(Ordering::Acquire) {
+                        let pinned_keep_alive = crate::state::harbor_lite::get_config()
+                            .is_pinned_keep_alive(&deploy.definition.id.to_string());
+                        if (deploy.definition.lazy && !pinned_keep_alive)
+                            || GAME_MODE_ACTIVE.load(Ordering::Acquire)
+                        {
                             return Vec::new();
                         }
                         deploy.start_all_webviews()
                     })
                     .unwrap_or_default();
+                // Drop evicted pods outside WIDGET_MANAGER.deployments TracedMutex.
+                drop(dropped_pods);
                 for creation in creations {
                     creation.execute();
                 }

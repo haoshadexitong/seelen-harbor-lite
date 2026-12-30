@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod dock_lock;
 pub mod handler;
 #[cfg(windows)]
 mod windows;
@@ -63,5 +64,25 @@ impl SeelenWeg {
     /// Apps pinned to the native taskbar of the OS, used to import them on the first run.
     pub fn native_pinned_apps() -> Result<Vec<WegItemData>> {
         imp::native_pinned_apps()
+    }
+
+    pub fn is_dock_locked() -> bool {
+        dock_lock::is_locked()
+    }
+
+    pub fn set_dock_locked(locked: bool) -> Result<bool> {
+        dock_lock::set_locked(locked)
+    }
+
+    pub fn toggle_dock_lock() -> Result<bool> {
+        dock_lock::toggle_locked()
+    }
+
+    pub fn reapply_dock_lock() {
+        dock_lock::reapply_all();
+    }
+
+    pub fn apply_dock_lock_to_hwnd(hwnd: seelen_core::system_state::WindowHandle) {
+        dock_lock::apply_to_pod_hwnd(hwnd);
     }
 }

@@ -19,33 +19,53 @@ pub trait SluCliCommand {
 
 // ===== Top-level =====
 
-/// Seelen UI Command Line Interface
+/// Harbor Lite / Seelen UI Command Line Interface
 #[derive(Debug, clap::Parser)]
-#[command(version, name = "Seelen UI")]
+#[command(version, name = "Harbor Lite (slu)")]
 pub struct AppCli {
     /// Prints some extra information on the console.
     #[arg(long, default_value_t)]
     pub verbose: bool,
+    /// Outputs structured JSON suitable for scripts and automation.
+    #[arg(long, global = true, default_value_t)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: AppCommand,
 }
 
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 pub enum AppCommand {
+    /// Prints Harbor Lite health, isolation, and log error/warn counters.
+    Health,
+    /// Prints Harbor Lite live state (dock lock, monitors, performance mode, config).
+    Status,
+    /// Prints Harbor Lite live process performance telemetry (handles, threads, memory, CPU).
+    Perf,
+    /// Manage the 3-screen native Dock lock state.
+    Dock(DockCli),
+    /// Inspect system tray icons.
+    Tray(TrayCli),
+    /// Reload Harbor Lite themes and harbor-lite.json configuration.
+    Theme(ThemeCli),
     /// Opens the Seelen settings gui.
     Settings,
     VirtualDesk(VirtualDesktopCli),
     Debugger(DebuggerCli),
+    #[command(hide = true)]
     WindowManager(WindowManagerCli),
     Popup(PopupsCli),
     Weg(WegCli),
     Widget(WidgetCli),
     Resource(ResourceManagerCli),
     Art(ArtCli),
+    #[command(hide = true)]
     TaskSwitcher(TaskSwitcherClient),
+    #[command(hide = true)]
     Wallpaper(WallpaperCli),
+    #[command(hide = true)]
     Event(EventCli),
     /// Toggle the global shortcuts pause state
+    #[command(hide = true)]
     ToggleShortcutsPause,
     /// Gracefully closes Seelen UI.
     Quit,
@@ -227,6 +247,53 @@ impl std::str::FromStr for DirectionOrIndex {
     }
 }
 
+// ===== Dock / Tray / Theme =====
+
+/// Manage Harbor Lite's 3-screen Dock lock state.
+#[derive(Debug, Serialize, Deserialize, clap::Args)]
+pub struct DockCli {
+    #[command(subcommand)]
+    pub command: DockCommand,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
+pub enum DockCommand {
+    /// Show current 3-screen Dock lock status and active pods.
+    Status,
+    /// Lock the Dock hidden on all connected displays.
+    Lock,
+    /// Unlock and restore the Dock on all connected displays.
+    Unlock,
+    /// Toggle 3-screen Dock lock state.
+    Toggle,
+}
+
+/// Inspect system tray state.
+#[derive(Debug, Serialize, Deserialize, clap::Args)]
+pub struct TrayCli {
+    #[command(subcommand)]
+    pub command: TrayCommand,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
+pub enum TrayCommand {
+    /// List active system tray icons.
+    List,
+}
+
+/// Manage Harbor Lite themes and configuration.
+#[derive(Debug, Serialize, Deserialize, clap::Args)]
+pub struct ThemeCli {
+    #[command(subcommand)]
+    pub command: ThemeCommand,
+}
+
+#[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
+pub enum ThemeCommand {
+    /// Reload harbor-lite.json and user themes without restarting.
+    Reload,
+}
+
 // ===== Widget =====
 
 #[derive(Debug, Serialize, Deserialize, clap::Args)]
@@ -237,8 +304,18 @@ pub struct WidgetCli {
 
 #[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
 pub enum WidgetCommand {
-    /// Triggers a widget
+    /// Lists all Harbor Lite widgets and keep-alive pool state.
+    List,
+    /// Shows runtime status of all widgets or a specific widget id.
+    Status { widget_id: Option<String> },
+    /// Triggers a widget.
     Trigger { widget_id: String },
+    /// Dismisses an open widget.
+    Dismiss { widget_id: String },
+    /// Soft-reloads active WebView(s) for a widget.
+    Reload { widget_id: String },
+    /// Pre-warms a lazy widget WebView on demand.
+    Prewarm { widget_id: String },
 }
 
 // ===== Popups =====
@@ -286,6 +363,14 @@ pub enum WegCommand {
         /// Which index should be started on weg.
         index: usize,
     },
+    /// Toggle native 3-screen Dock lock (hidden/restored across all displays).
+    ToggleLock,
+    /// Lock the Dock hidden on all connected displays.
+    Lock,
+    /// Unlock and restore the Dock on all connected displays.
+    Unlock,
+    /// Print current Dock lock status (`1` = locked, `0` = unlocked).
+    LockStatus,
 }
 
 // ===== WindowManager =====
@@ -441,4 +526,58 @@ pub enum EventCommand {
     Clear,
     /// List the available seasonal events.
     List,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn global_json_flag_works_before_and_after_subcommands() {
+        let cli1 = AppCli::try_parse_from(["slu", "--json", "health"]).unwrap();
+        assert!(cli1.json);
+        assert!(matches!(cli1.command, AppCommand::Health));
+
+        let cli2 = AppCli::try_parse_from(["slu", "perf", "--json"]).unwrap();
+        assert!(cli2.json);
+        assert!(matches!(cli2.command, AppCommand::Perf));
+
+        let cli3 = AppCli::try_parse_from(["slu", "dock", "toggle", "--json"]).unwrap();
+        assert!(cli3.json);
+        assert!(matches!(
+            cli3.command,
+            AppCommand::Dock(DockCli {
+                command: DockCommand::Toggle
+            })
+        ));
+
+        let cli4 = AppCli::try_parse_from([
+            "slu",
+            "widget",
+            "prewarm",
+            "@seelen/quick-settings",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli4.json);
+        assert!(matches!(
+            cli4.command,
+            AppCommand::Widget(WidgetCli {
+                command: WidgetCommand::Prewarm { ref widget_id }
+            }) if widget_id == "@seelen/quick-settings"
+        ));
+    }
+
+    #[test]
+    fn legacy_weg_commands_remain_parseable() {
+        let cli = AppCli::try_parse_from(["slu", "weg", "lock-status"]).unwrap();
+        assert!(!cli.json);
+        assert!(matches!(
+            cli.command,
+            AppCommand::Weg(WegCli {
+                subcommand: WegCommand::LockStatus
+            })
+        ));
+    }
 }

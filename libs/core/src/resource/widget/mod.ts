@@ -9,9 +9,10 @@ import {
   WidgetPreset,
   type WidgetSettingItem,
   WidgetStatus,
+  type WindowIdentity,
 } from "@seelen-ui/types";
 import { invoke, SeelenCommand, SeelenEvent } from "../../handlers/mod.ts";
-import { debounce } from "../../utils/async.ts";
+import { debounce, type DebouncedFunction } from "../../utils/async.ts";
 import { adjustPositionByPlacement, fitIntoMonitor, initMonitorsState } from "./positioning.ts";
 import { startThemingTool } from "../theme/theming.ts";
 import type { InitWidgetOptions, ReadyWidgetOptions, WidgetInformation } from "./interfaces.ts";
@@ -22,6 +23,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { cursorPosition } from "@tauri-apps/api/window";
 import { OPTIMISTIC_FRAME } from "./abstractions/3_autosize.ts";
 import { HoverDismissal } from "./hover.ts";
+import { PopupToggleGuard } from "./popup_toggle.ts";
 
 interface WidgetInternalState {
   initialized: boolean;
@@ -62,6 +64,20 @@ export class Widget extends WidgetBasics {
     initialized: false,
     ready: false,
   };
+
+  /** Pending focus-loss hide timer (cancelled immediately on `show()` or explicit toggle close). */
+  private _hideOnFocusLossTimer: DebouncedFunction<() => void> | null = null;
+  /** Spatial & temporal #2148 repeat-click guard scoped to the exact trigger button. */
+  private readonly _popupToggleGuard = new PopupToggleGuard();
+
+  protected override onBeforeShow(): void {
+    this.cancelPendingFocusLossHide();
+  }
+
+  private cancelPendingFocusLossHide(): void {
+    this._popupToggleGuard.cancelPendingFocusLoss();
+    this._hideOnFocusLossTimer?.cancel();
+  }
 
   private constructor(widget: IWidget) {
     super();
@@ -114,10 +130,23 @@ export class Widget extends WidgetBasics {
       },
     );
     let focusable = true;
+    let isHoverMode = false;
     let triggerToken = 0;
 
     this.onVisibilityChange((visible) => {
       if (!visible) hoverDismissal.stop();
+    });
+
+    // Register Escape keydown handler so non-hover popups always close reliably via Esc.
+    globalThis.window.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && this.visible && !isHoverMode) {
+        event.preventDefault();
+        triggerToken++;
+        hoverDismissal.stop();
+        this.cancelPendingFocusLossHide();
+        this._popupToggleGuard.clearSuppression();
+        this.hide().catch(console.error);
+      }
     });
 
     this.preReadyTasks.push(
@@ -125,6 +154,8 @@ export class Widget extends WidgetBasics {
         .listen(SeelenEvent.WidgetDismissed, () => {
           triggerToken++;
           hoverDismissal.stop();
+          this.cancelPendingFocusLossHide();
+          this._popupToggleGuard.clearSuppression();
           if (this.visible) {
             this.hide().catch(console.error);
           }
@@ -132,16 +163,36 @@ export class Widget extends WidgetBasics {
         .then(() => {}),
     );
 
-    this.onTrigger(async ({ desiredPosition, alignX, alignY, source, anchorRect }) => {
+    this.onTrigger(async ({ desiredPosition, alignX, alignY, source, anchorRect, callerWindowId }) => {
       const token = ++triggerToken;
       let visToken = this.visibilityToken;
       const isCancelled = (): boolean => token !== triggerToken || visToken !== this.visibilityToken;
       const hover = source === TriggerSource.Hover;
+      const effectiveCallerId: WindowIdentity | null = callerWindowId ?? null;
+
       // Hovering again (e.g. another anchor) updates the popup instead of closing it.
-      if (toggleOnTrigger && !hover && this.visible) {
-        await this.hide();
-        return;
+      if (toggleOnTrigger && !hover) {
+        if (this.visible) {
+          this.cancelPendingFocusLossHide();
+          this._popupToggleGuard.clearSuppression();
+          await this.hide();
+          return;
+        }
+
+        // #2148: Suppress an immediate re-open ONLY when focus loss came from clicking the exact
+        // same toggle button within 250ms of `WM_LBUTTONDOWN` (never on unrelated blur clicks).
+        if (this._popupToggleGuard.shouldSuppressReopen(effectiveCallerId, Date.now())) {
+          return;
+        }
       }
+
+      isHoverMode = hover;
+      this._popupToggleGuard.recordOpen(
+        effectiveCallerId,
+        anchorRect ?? null,
+        desiredPosition ?? null,
+      );
+      this.cancelPendingFocusLossHide();
 
       if (desiredPosition) {
         await this.adjustAndSetPosition(desiredPosition.x, desiredPosition.y, alignX, alignY);
@@ -187,12 +238,24 @@ export class Widget extends WidgetBasics {
     let wasFocused = false;
 
     const hideDelayed = debounce(() => {
-      this.hide();
+      if (this.visible) {
+        this._popupToggleGuard.onFocusLossHideFired();
+        this.hide().catch(console.error);
+      } else {
+        this._popupToggleGuard.cancelPendingFocusLoss();
+      }
     }, 100);
+    this._hideOnFocusLossTimer = hideDelayed;
 
     subscribe(SeelenEvent.GlobalFocusChanged, ({ payload: focused }) => {
       if (focused.id !== this.windowId && focused.ownerId !== this.windowId) {
         if (wasFocused) {
+          this._popupToggleGuard.onFocusLostTo(
+            focused.id,
+            focused.ownerId,
+            Date.now(),
+            cursorPosition,
+          );
           hideDelayed();
         }
         wasFocused = false;
@@ -200,6 +263,7 @@ export class Widget extends WidgetBasics {
       }
 
       wasFocused = true;
+      this._popupToggleGuard.cancelPendingFocusLoss();
       hideDelayed.cancel();
     });
   }
@@ -278,7 +342,23 @@ export class Widget extends WidgetBasics {
     this.runtimeState.initialized = true;
     await this.prepare();
 
-    this._destroyOnHide = options.closeOnHide ?? this.def.lazy;
+    if (options.closeOnHide !== undefined) {
+      this._destroyOnHide = options.closeOnHide;
+    } else if (this.def.preset === WidgetPreset.Popup) {
+      // Harbor Lite v3: 读取声明式 harbor-lite.json（keepAliveWidgets / popupKeepAliveMax），
+      // 命中的常驻/LRU 池弹窗跳过客户端 30s debouncedClose，由 Rust WidgetManager 统一执行 LRU 淘汰。
+      const harborCfg = await invoke(SeelenCommand.GetHarborLiteConfig).catch(() => null);
+      if (harborCfg) {
+        const isPinnedKeepAlive = Array.isArray(harborCfg.keepAliveWidgets) &&
+          harborCfg.keepAliveWidgets.includes(this.id);
+        const isPooledKeepAlive = (harborCfg.popupKeepAliveMax ?? 0) > 0;
+        this._destroyOnHide = !(isPinnedKeepAlive || isPooledKeepAlive);
+      } else {
+        this._destroyOnHide = this.def.lazy;
+      }
+    } else {
+      this._destroyOnHide = this.def.lazy;
+    }
 
     if (options.normalizeDevicePixelRatio) {
       await this.normalizeDevicePixelRatio();
@@ -316,7 +396,10 @@ export class Widget extends WidgetBasics {
     }
 
     if (options.useThemes ?? true) {
-      await startThemingTool();
+      await startThemingTool({
+        isVisible: () => this.visible,
+        onVisibilityChange: (cb) => this.onVisibilityChange(cb),
+      });
     }
 
     if (options.disableCssAnimations ?? true) {
@@ -346,7 +429,9 @@ export class Widget extends WidgetBasics {
     }
     this.runtimeState.ready = true;
 
-    const { show = !this.def.lazy } = options;
+    // Pre-warmed Popup widgets (`lazy: false` + `preset === Popup`, e.g. Quick Settings)
+    // must boot silently in the background without popping open on screen.
+    const { show = !this.def.lazy && this.def.preset !== WidgetPreset.Popup } = options;
 
     const alreadyVisible = await this.window.isVisible();
     this._visible = alreadyVisible;
@@ -450,11 +535,12 @@ export class Widget extends WidgetBasics {
   }
 
   /**
-   * Will force foreground the widget.\
-   * No need to focus the webview itself, wry moves the focus into it on the window `WM_SETFOCUS`.
+   * Will force foreground the widget and ensure the WebView DOM receives keyboard focus
+   * (so `Escape` and keyboard navigation work immediately after `show()`).
    */
   public async focus(): Promise<void> {
     await invoke(SeelenCommand.RequestFocus).catch(() => {});
+    globalThis.window.focus();
   }
 }
 

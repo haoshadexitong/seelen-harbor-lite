@@ -3,8 +3,8 @@ use slu_ipc::messages::{IpcResponse, SvcAction};
 use crate::{
     error::Result,
     modules::{
-        hotkeys::HotkeysManager, native_wallpaper::NativeWallpaperManager, startup::StartupManager,
-        taskbar::TaskbarManager, window_positioning::WindowPositioningManager,
+        startup::StartupManager, taskbar::TaskbarManager,
+        window_positioning::WindowPositioningManager,
     },
 };
 
@@ -36,25 +36,14 @@ async fn _process_action(command: SvcAction) -> Result<()> {
         SvcAction::SetForeground(window) => {
             WindowPositioningManager::instance().set_foreground(window)?
         }
-        SvcAction::SetShortcuts(shortcuts) => {
-            HotkeysManager::instance().set_shortcuts(shortcuts)?
-        }
-        SvcAction::StartShortcutRegistration => {
-            HotkeysManager::instance().start_recording().await?
-        }
-        SvcAction::StopShortcutRegistration => HotkeysManager::instance().stop_recording(),
+        // Harbor Lite: global-shortcuts and wallpaper-manager are hard-stripped.
+        SvcAction::SetShortcuts(_)
+        | SvcAction::StartShortcutRegistration
+        | SvcAction::StopShortcutRegistration
+        | SvcAction::SetNativeWallpaper { .. }
+        | SvcAction::RestoreNativeWallpaper => {}
         SvcAction::HideNativeTaskbar => TaskbarManager::instance().hide(),
         SvcAction::RestoreNativeTaskbar => TaskbarManager::instance().restore()?,
-        SvcAction::SetNativeWallpaper { path } => {
-            tokio::task::spawn_blocking(move || NativeWallpaperManager::instance().set(path))
-                .await
-                .map_err(|err| err.to_string())??
-        }
-        SvcAction::RestoreNativeWallpaper => {
-            tokio::task::spawn_blocking(|| NativeWallpaperManager::instance().restore())
-                .await
-                .map_err(|err| err.to_string())??
-        }
     }
     Ok(())
 }

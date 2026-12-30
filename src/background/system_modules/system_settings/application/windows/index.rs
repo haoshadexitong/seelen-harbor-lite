@@ -5,10 +5,13 @@ use slu_utils::windows::Com;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use seelen_core::system_state::{SystemSettingEntry, SystemSettingKind};
+use serde::{Deserialize, Serialize};
 use windows::Win32::{
+    Globalization::GetUserDefaultUILanguage,
     Storage::EnhancedStorage::PKEY_InfoTipText,
     UI::Shell::{
         BHID_EnumItems, IEnumShellItems, IShellItem2, SIGDN_DESKTOPABSOLUTEPARSING,
@@ -17,7 +20,11 @@ use windows::Win32::{
 };
 use windows_core::Interface;
 
-use crate::{error::Result, utils::constants::SEELEN_COMMON, windows_api::WindowsApi};
+use crate::{
+    error::Result,
+    utils::{atomic_write_file, constants::SEELEN_COMMON},
+    windows_api::WindowsApi,
+};
 
 use super::index_schema::{ApplicationInformation, PcSettingsIndex};
 
@@ -39,9 +46,117 @@ const SYSTEM_GLYPH_FONTS: [(&str, &str); 2] = [
 const GENERIC_SETTING_GLYPH: &str = "\u{E8A7}";
 /// Folder inside the app cache where private fonts are copied, to be reachable by the webviews.
 const FONTS_CACHE_FOLDER: &str = "system_fonts";
+/// Disk cache file for pre-parsed Windows Settings & Control Panel search entries.
+const SETTINGS_INDEX_CACHE_FILE: &str = "system_settings_index_v1.json";
+const SETTINGS_INDEX_CACHE_VERSION: u32 = 1;
 
-/// Builds the whole index. Slow (reads big XML files and walks the control panel folder).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FileFingerprint {
+    name: String,
+    size: u64,
+    mtime_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedSettingsIndex {
+    version: u32,
+    locale: String,
+    fingerprints: Vec<FileFingerprint>,
+    entries: Vec<SystemSettingEntry>,
+}
+
+fn file_fingerprint(name: impl Into<String>, path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(FileFingerprint {
+        name: name.into(),
+        size: meta.len(),
+        mtime_secs,
+    })
+}
+
+fn compute_source_fingerprints(windir: &Path) -> (String, Vec<FileFingerprint>) {
+    let locale = format!("{:04x}", unsafe { GetUserDefaultUILanguage() });
+    let mut fingerprints = Vec::new();
+    if let Some(fp) = file_fingerprint(SETTINGS_APP_PRI, &windir.join(SETTINGS_APP_PRI)) {
+        fingerprints.push(fp);
+    }
+    if let Ok(read_dir) = std::fs::read_dir(windir.join(r"ImmersiveControlPanel\Settings")) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with("AllSystemSettings_")
+                && name.ends_with(".xml")
+                && let Some(fp) = file_fingerprint(name.into_owned(), &path)
+            {
+                fingerprints.push(fp);
+            }
+        }
+    }
+    fingerprints.sort_by(|a, b| a.name.cmp(&b.name));
+    (locale, fingerprints)
+}
+
+fn try_load_cached_index(
+    cache_path: &Path,
+    locale: &str,
+    fingerprints: &[FileFingerprint],
+) -> Option<Vec<SystemSettingEntry>> {
+    let bytes = std::fs::read(cache_path).ok()?;
+    let cached: CachedSettingsIndex = serde_json::from_slice(&bytes).ok()?;
+    if cached.version == SETTINGS_INDEX_CACHE_VERSION
+        && cached.locale == locale
+        && cached.fingerprints == fingerprints
+        && !cached.entries.is_empty()
+    {
+        return Some(cached.entries);
+    }
+    None
+}
+
+fn save_cached_index(
+    cache_path: &Path,
+    locale: String,
+    fingerprints: Vec<FileFingerprint>,
+    entries: &[SystemSettingEntry],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let payload = CachedSettingsIndex {
+        version: SETTINGS_INDEX_CACHE_VERSION,
+        locale,
+        fingerprints,
+        entries: entries.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&payload)
+        && let Err(err) = atomic_write_file(cache_path, &bytes)
+    {
+        log::debug!("Failed to persist system settings index cache: {err:?}");
+    }
+}
+
+/// Builds the whole index, reusing a validated disk cache keyed by UI locale and Windows
+/// Settings XML/PRI fingerprints to avoid slow XML parsing on every boot.
 pub fn build_entries() -> Vec<SystemSettingEntry> {
+    let cache_path = SEELEN_COMMON
+        .app_cache_dir()
+        .join(SETTINGS_INDEX_CACHE_FILE);
+    let (locale, fingerprints) = compute_source_fingerprints(SEELEN_COMMON.system_dir());
+
+    if let Some(entries) = try_load_cached_index(&cache_path, &locale, &fingerprints) {
+        log::debug!(
+            "Loaded {} system settings entries from disk cache",
+            entries.len()
+        );
+        return entries;
+    }
+
     let mut entries = SystemSettingsIndex::enum_settings_pages().unwrap_or_else(|e| {
         log::error!("Failed to enumerate settings pages: {e:?}");
         Vec::new()
@@ -53,6 +168,7 @@ pub fn build_entries() -> Vec<SystemSettingEntry> {
         }),
     );
     log::trace!("System settings index built with {} entries", entries.len());
+    save_cached_index(&cache_path, locale, fingerprints, &entries);
     entries
 }
 
@@ -314,4 +430,50 @@ fn resolve_settings_string(source: &str, settings_pri: &str) -> Option<String> {
 
     let resolved = resolved.trim();
     (!resolved.is_empty() && !resolved.starts_with("@{")).then(|| resolved.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_index_roundtrip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "harbor_settings_idx_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join(SETTINGS_INDEX_CACHE_FILE);
+
+        let fps = vec![FileFingerprint {
+            name: "AllSystemSettings_test.xml".into(),
+            size: 1234,
+            mtime_secs: 99999,
+        }];
+        let entries = vec![SystemSettingEntry {
+            kind: SystemSettingKind::Settings,
+            title: "Display".into(),
+            description: None,
+            keywords: vec!["monitor".into()],
+            target: "ms-settings:display".into(),
+            glyph: None,
+            font_family: None,
+            font_path: None,
+        }];
+
+        save_cached_index(&cache_path, "0804".into(), fps.clone(), &entries);
+
+        let hit = try_load_cached_index(&cache_path, "0804", &fps);
+        assert_eq!(hit.as_ref().map(Vec::len), Some(1));
+
+        // Locale mismatch invalidates cache.
+        assert!(try_load_cached_index(&cache_path, "0409", &fps).is_none());
+
+        // Fingerprint mtime change invalidates cache.
+        let mut stale_fps = fps;
+        stale_fps[0].mtime_secs += 1;
+        assert!(try_load_cached_index(&cache_path, "0804", &stale_fps).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

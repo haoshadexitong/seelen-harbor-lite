@@ -40,6 +40,20 @@ use crate::{
 
 use super::domain::StateEvent;
 
+/// Widget IDs hard-stripped in Harbor Lite (never loaded, enabled, or instantiated).
+pub const STRIPPED_WIDGET_IDS: &[&str] = &[
+    "@seelen/window-manager",
+    "@seelen/wallpaper-manager",
+    "@seelen/workspaces-viewer",
+    "@seelen/flyouts",
+    "@seelen/task-switcher",
+];
+
+pub fn is_stripped_widget(widget_id: &WidgetId) -> bool {
+    let raw = widget_id.to_string();
+    STRIPPED_WIDGET_IDS.contains(&raw.as_str())
+}
+
 /// Key of the layout setting declared on the window manager widget metadata
 const WM_LAYOUT_SETTING_KEY: &str = "layout";
 
@@ -96,6 +110,9 @@ impl AppSettings {
     }
 
     pub fn is_widget_enabled(&self, widget_id: &WidgetId) -> bool {
+        if is_stripped_widget(widget_id) {
+            return false;
+        }
         self.settings.is_widget_enabled(widget_id)
     }
 
@@ -104,6 +121,9 @@ impl AppSettings {
         widget_id: &WidgetId,
         monitor_id: &MonitorId,
     ) -> bool {
+        if is_stripped_widget(widget_id) {
+            return false;
+        }
         self.settings
             .is_widget_enabled_on_monitor(widget_id, monitor_id)
     }

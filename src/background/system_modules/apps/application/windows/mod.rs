@@ -22,7 +22,7 @@ use crate::{
 };
 
 /// Interval of the revalidation of the known windows, for changes without a hook event.
-const REVALIDATE_INTERVAL: Duration = Duration::from_secs(5);
+const REVALIDATE_INTERVAL: Duration = Duration::from_secs(15);
 
 type EventCallback = Arc<dyn Fn(AppsSysEvent) + Send + Sync>;
 

@@ -1,11 +1,10 @@
 pub mod bond;
 pub mod constants;
-pub mod discord;
+pub mod event_dispatcher;
 pub mod event_manager;
 pub mod integrity;
 pub mod keyed_debounce;
 pub mod lock_free;
-pub mod updater;
 
 use std::{
     fs::{File, create_dir_all},
@@ -156,6 +155,27 @@ pub fn collect_files(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| e.file_type().is_file())
         .map(|entry| entry.into_path())
         .collect()
+}
+
+/// Runs a parallel closure inside a temporary bounded `rayon` thread pool that is dropped
+/// immediately after completion, preventing 16 permanent idle global rayon worker threads
+/// from lingering in `seelen-ui.exe` for the entire session.
+pub fn with_scoped_rayon_pool<F, R>(num_threads: usize, f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    if rayon::current_thread_index().is_some() {
+        return f();
+    }
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads.max(1))
+        .thread_name(|i| format!("SLU - BootWorker-{i}"))
+        .build()
+    {
+        Ok(pool) => pool.install(f),
+        Err(_) => f(),
+    }
 }
 
 #[cfg(test)]

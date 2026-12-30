@@ -1,25 +1,23 @@
 import { invoke, PluginList, SeelenCommand, SeelenEvent, Settings, subscribe, Widget } from "@seelen-ui/lib";
-import type { UserAppWindowColors } from "@seelen-ui/lib/types";
+import { HideMode, type UserAppWindowColors } from "@seelen-ui/lib/types";
 import { lazyRune } from "libs/ui/svelte/utils";
 
 export const currentMonitorId = Widget.getCurrent().decoded.monitorId!;
 
-export const virtualDesktop = lazyRune(async () => {
-  const initialDesktops = await invoke(SeelenCommand.StateGetVirtualDesktops);
-  return initialDesktops.monitors[currentMonitorId];
-});
-subscribe(SeelenEvent.VirtualDesktopsChanged, (e) => {
-  virtualDesktop.value = e.payload.monitors[currentMonitorId];
-});
-
+// Harbor Lite v3: 合并原本重复的两路 StateGetVirtualDesktops / VirtualDesktopsChanged 订阅
 export const virtualDesktops = lazyRune(() => invoke(SeelenCommand.StateGetVirtualDesktops));
 subscribe(SeelenEvent.VirtualDesktopsChanged, virtualDesktops.setByPayload);
+
+export const virtualDesktop = {
+  get value() {
+    return virtualDesktops.value.monitors[currentMonitorId];
+  },
+};
 
 export const monitors = lazyRune(() => invoke(SeelenCommand.SystemGetMonitors));
 subscribe(SeelenEvent.SystemMonitorsChanged, monitors.setByPayload);
 
 export const mousePos = lazyRune(() => invoke(SeelenCommand.GetMousePosition));
-subscribe(SeelenEvent.GlobalMouseMove, mousePos.setByPayload);
 
 export const settings = lazyRune(() => Settings.getAsync());
 Settings.onChange((s) => (settings.value = s));
@@ -46,7 +44,6 @@ PluginList.onChange((list) => {
 });
 
 await Promise.all([
-  virtualDesktop.init(),
   virtualDesktops.init(),
   monitors.init(),
   mousePos.init(),
@@ -58,3 +55,32 @@ await Promise.all([
   toolbarItems.init(),
   plugins.init(),
 ]);
+
+// Harbor Lite v3: 顶栏常显（hideMode === HideMode.Never）时完全退订 GlobalMouseMove，
+// 消除每像素鼠标移动产生的 WebSocket JSON 解析与共享渲染器 V8 堆抖动。
+$effect.root(() => {
+  $effect(() => {
+    const hideMode = settings.value.byWidget["@seelen/fancy-toolbar"].hideMode;
+    if (hideMode === HideMode.Never) {
+      return;
+    }
+
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    subscribe(SeelenEvent.GlobalMouseMove, mousePos.setByPayload)
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unsub = fn;
+        }
+      })
+      .catch(console.error);
+
+    return () => {
+      disposed = true;
+      unsub?.();
+      unsub = null;
+    };
+  });
+});

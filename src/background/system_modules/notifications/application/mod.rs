@@ -42,9 +42,31 @@ impl NotificationManager {
 
     fn init(&mut self) -> Result<()> {
         self.platform.init(Self::on_platform_event)?;
-        for id in self.platform.notification_ids()? {
-            self.load_notification(id).log_error();
-        }
+        // Load historical WinRT notifications on a background thread so the first
+        // `get_notifications()` / `get_notifications_mode()` call during boot never
+        // blocks toolbar or Dock mounting for several seconds.
+        crate::utils::spawn_named_thread("Notifications Initial Load", || {
+            let manager = Self::instance();
+            let Ok(ids) = manager.platform.notification_ids().map_err(|err| {
+                log::debug!("Failed to list initial notifications: {err}");
+                err
+            }) else {
+                return;
+            };
+            let mut loaded_any = false;
+            for id in ids {
+                if manager.notifications.contains_key(&id) {
+                    continue;
+                }
+                if let Ok(Some(notification)) = manager.platform.notification(id) {
+                    manager.notifications.upsert(id, notification);
+                    loaded_any = true;
+                }
+            }
+            if loaded_any {
+                Self::send(NotificationsEvent::ListChanged);
+            }
+        });
         Ok(())
     }
 

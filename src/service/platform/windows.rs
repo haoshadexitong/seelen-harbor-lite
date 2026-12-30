@@ -12,14 +12,17 @@ use crate::{error::Result, windows_api::WindowsApi};
 
 pub fn prepare_process() -> Result<()> {
     WindowsApi::set_process_dpi_aware()?;
-    WindowsApi::enable_privilege(SE_TCB_NAME)?;
+    // Best-effort in portable user-session mode (no UAC elevation required).
+    if let Err(err) = WindowsApi::enable_privilege(SE_TCB_NAME) {
+        log::debug!("SE_TCB_NAME not enabled in portable user session (non-fatal): {err}");
+    }
     Ok(())
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createmutexw
 pub fn is_already_running() -> bool {
     let session_id = WindowsApi::current_session_id();
-    let mutex_name = format!("Local\\Seelen-UI-Service-Instance-{session_id}");
+    let mutex_name = format!("Local\\Harbor-Lite-Service-Instance-{session_id}");
     let mutex_name_wide = WindowsString::from_str(&mutex_name);
 
     // Try to create a named mutex specific to the current session

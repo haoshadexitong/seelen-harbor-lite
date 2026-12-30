@@ -9,7 +9,7 @@ use std::sync::Once;
 
 use seelen_core::{
     handlers::SeelenEvent,
-    resource::{SluResource, Wallpaper, WallpaperId},
+    resource::WallpaperId,
     state::VirtualDesktops,
     system_state::MonitorId,
 };
@@ -17,15 +17,11 @@ use seelen_core::{
 use crate::{
     app::emit_to_webviews,
     error::Result,
-    resources::RESOURCES,
-    utils::date_based_hex_id,
     widgets::permissions::{WidgetPerm, request_widget_permission},
 };
 
 pub use self::{
-    application::{
-        MINIMIZED_BY_WORKSPACES, VdManager, WorkspaceWallpapersManager, native_wallpaper,
-    },
+    application::{VdManager, native_wallpaper},
     domain::VirtualDesktopEvent,
 };
 
@@ -93,28 +89,18 @@ impl crate::tauri_handlers::Handlers {
     }
 
     pub fn wallpaper_next() {
-        WorkspaceWallpapersManager::next();
+        // Harbor Lite: wallpaper-manager is hard-stripped.
     }
 
     pub fn wallpaper_prev() {
-        WorkspaceWallpapersManager::previous();
+        // Harbor Lite: wallpaper-manager is hard-stripped.
     }
 
     pub async fn wallpaper_save_thumbnail(
-        wallpaper_id: WallpaperId,
-        thumbnail_bytes: Vec<u8>,
+        _wallpaper_id: WallpaperId,
+        _thumbnail_bytes: Vec<u8>,
     ) -> Result<()> {
-        let Some(wallpaper) = RESOURCES.wallpapers.get_sync(&wallpaper_id) else {
-            return Err("Invalid wallpaper id".into());
-        };
-
-        let thumbnail_filename = format!("thumbnail_{}.jpg", date_based_hex_id());
-        let thumbnail_path = wallpaper.metadata.directory()?.join(&thumbnail_filename);
-        tokio::fs::write(&thumbnail_path, &thumbnail_bytes).await?;
-
-        let mut wallpaper_mut = Wallpaper::clone(&wallpaper);
-        wallpaper_mut.thumbnail_filename = Some(thumbnail_filename);
-        wallpaper_mut.save().await?;
+        // Harbor Lite: wallpaper-manager is hard-stripped.
         Ok(())
     }
 }

@@ -20,12 +20,11 @@ use crate::{
     error::Result,
     logger::SluServiceLogger,
     modules::{
-        app_management::AppManager, hotkeys::HotkeysManager, lifecycle::LifecycleManager,
-        native_wallpaper::NativeWallpaperManager, startup::StartupManager, taskbar::TaskbarManager,
+        app_management::AppManager, lifecycle::LifecycleManager, taskbar::TaskbarManager,
     },
 };
 
-pub const SERVICE_DISPLAY_NAME: &str = "Seelen UI Service";
+pub const SERVICE_DISPLAY_NAME: &str = "Harbor Lite Service";
 
 static ASYNC_RUNTIME_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
@@ -84,11 +83,10 @@ pub fn setup() -> Result<()> {
     Ok(())
 }
 
-/// Restores what the service changed on the system: native taskbar, wallpaper and shortcuts.
+/// Restores what the service changed on the system: native taskbar only
+/// (Harbor Lite strips native wallpaper takeover and global hotkeys).
 fn cleanup() {
     log_error!(TaskbarManager::instance().restore());
-    log_error!(NativeWallpaperManager::instance().restore());
-    HotkeysManager::instance().stop();
 }
 
 #[tokio::main]
@@ -98,7 +96,7 @@ async fn main() {
     }
 
     if let Err(err) = SluServiceLogger::init() {
-        let fallback = std::env::temp_dir().join("slu-service-logger-error.log");
+        let fallback = std::env::temp_dir().join("harbor-lite-service-logger-error.log");
         let _ = std::fs::write(&fallback, format!("Failed to initialize logger: {err:?}"));
         std::process::exit(1);
     }
@@ -109,7 +107,7 @@ async fn main() {
     }
 
     if platform::is_already_running() {
-        println!("Seelen UI Service is already running");
+        println!("Harbor Lite Service is already running");
         return;
     }
 
@@ -120,21 +118,18 @@ async fn main() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     EXIT_CHANNEL.set(tx).unwrap();
 
-    if let Err(err) = StartupManager::instance().register_service() {
-        log::error!("Failed to create service task: {err:?}");
-        std::process::exit(1);
-    }
+    // Harbor Lite portable mode: never register Windows Task Scheduler tasks.
 
     let version = env!("CARGO_PKG_VERSION");
     let debug = if is_development() { " (debug)" } else { "" };
     let local = if is_local_dev() { " (local)" } else { "" };
     log::info!("──────────────────────────────────────────────────-");
-    log::info!("Starting Seelen UI Service v{version}{local}{debug}");
+    log::info!("Starting Harbor Lite Service v{version}{local}{debug}");
     log::info!("Arguments: {:?}", std::env::args().collect_vec());
 
     if let Err(err) = setup() {
         log::error!("Service setup failed: {:?}", err);
-        // Run cleanup even on setup failure so the taskbar/wallpaper/hotkeys are restored
+        // Run cleanup even on setup failure so the taskbar is restored
         cleanup();
         std::process::exit(1);
     };
@@ -144,6 +139,6 @@ async fn main() {
 
     // shutdown tasks:
     cleanup();
-    log::info!("Seelen UI Service exited with code {exit_code}");
+    log::info!("Harbor Lite Service exited with code {exit_code}");
     std::process::exit(exit_code as i32);
 }

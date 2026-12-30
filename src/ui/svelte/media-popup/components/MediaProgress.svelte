@@ -3,6 +3,7 @@
   import { invoke, SeelenCommand } from "@seelen-ui/lib";
   import { nanosecondsToPlayingTime } from "libs/ui/utils";
   import { throttle } from "lodash";
+  import { globalState } from "../state.svelte.ts";
 
   interface Props {
     session: MediaPlayer;
@@ -31,8 +32,10 @@
     now = timestamp;
   });
 
+  // Harbor Lite v3: 仅在弹窗可见且正在播放时运行 250ms 进度插值定时器（常驻隐藏态 0% CPU）
   $effect(() => {
-    if (!session.playing) return;
+    if (!globalState.visible || !session.playing) return;
+    now = Date.now();
     const interval = setInterval(() => {
       now = Date.now();
     }, 250);

@@ -4,6 +4,22 @@ import { locale } from "./i18n/index.ts";
 import { lazyRune } from "libs/ui/svelte/utils/LazyRune.svelte.ts";
 
 let widget = Widget.getCurrent();
+const pauseWhenHidden = {
+  isVisible: () => widget.visible,
+  onVisibilityChange: (cb: (visible: boolean) => void) => widget.onVisibilityChange(cb),
+};
+
+let isVisible = $state(widget.visible);
+let currentView = $state<"main" | "mixer">("main");
+let selectedDeviceId = $state<string | null>(null);
+
+widget.onVisibilityChange((visible) => {
+  isVisible = visible;
+  if (!visible) {
+    currentView = "main";
+    selectedDeviceId = null;
+  }
+});
 
 const settings = lazyRune(() => Settings.getAsync());
 Settings.onChange((s) => (settings.value = s));
@@ -15,16 +31,13 @@ $effect.root(() => {
   });
 });
 
-let mediaDevices = lazyRune(() => invoke(SeelenCommand.GetMediaDevices));
+let mediaDevices = lazyRune(() => invoke(SeelenCommand.GetMediaDevices), { pauseWhenHidden });
 subscribe(SeelenEvent.MediaDevices, mediaDevices.setByPayload);
 
-let mediaSessions = lazyRune(() => invoke(SeelenCommand.GetMediaSessions));
+let mediaSessions = lazyRune(() => invoke(SeelenCommand.GetMediaSessions), { pauseWhenHidden });
 subscribe(SeelenEvent.MediaSessions, mediaSessions.setByPayload);
 
 await Promise.all([mediaDevices.init(), mediaSessions.init()]);
-
-let currentView = $state<"main" | "mixer">("main");
-let selectedDeviceId = $state<string | null>(null);
 
 widget.window.onFocusChanged((e) => {
   if (!e.payload) {
@@ -35,6 +48,10 @@ widget.window.onFocusChanged((e) => {
 });
 
 class State {
+  get visible(): boolean {
+    return isVisible;
+  }
+
   get inputs(): MediaDevice[] {
     return mediaDevices.value[0];
   }

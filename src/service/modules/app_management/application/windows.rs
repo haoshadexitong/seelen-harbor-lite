@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use sysinfo::ProcessesToUpdate;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
@@ -6,9 +8,15 @@ use crate::{
 };
 
 const APP_EXE_NAME: &str = "seelen-ui.exe";
-const APP_MSIX_AUMID: &str = "Seelen.SeelenUI_p6yyn03m1894e!App";
 
 pub struct WindowsAppManagement;
+
+impl WindowsAppManagement {
+    fn sibling_app_exe() -> Result<PathBuf> {
+        let exe = std::env::current_exe()?.with_file_name(APP_EXE_NAME);
+        Ok(exe.canonicalize().unwrap_or(exe))
+    }
+}
 
 impl AppManagementSystem for WindowsAppManagement {
     fn create() -> Self {
@@ -16,30 +24,28 @@ impl AppManagementSystem for WindowsAppManagement {
     }
 
     fn launch_app(&self) -> Result<()> {
-        let path = if WindowsApi::was_installed_using_msix() {
-            format!("shell:AppsFolder\\{APP_MSIX_AUMID}")
-        } else {
-            std::env::current_exe()?
-                .with_file_name(APP_EXE_NAME)
-                .to_string_lossy()
-                .to_string()
-        };
-        // Use explorer.exe to spawn the app de-elevated (with the interactive user's token),
-        // since the service runs elevated (TASK_RUNLEVEL_HIGHEST). ShellExecuteExW called
-        // from an elevated process inherits the elevated token, causing an infinite restart loop.
-        std::process::Command::new("explorer.exe")
-            .arg(&path)
-            .spawn()?;
+        // Harbor Lite portable isolation: ALWAYS spawn our own sibling executable,
+        // never the Store MSIX package AUMID.
+        let sibling = Self::sibling_app_exe()?;
+        std::process::Command::new(&sibling).spawn()?;
         Ok(())
     }
 
     fn kill_app_instances(&self) -> Result<()> {
         let current_session = WindowsApi::current_session_id();
+        let expected_exe = Self::sibling_app_exe()?;
 
         let mut sys = sysinfo::System::new();
         sys.refresh_processes(ProcessesToUpdate::All, true);
         let instances = sys.processes().values().filter(|p| {
-            if !p.exe().is_some_and(|path| path.ends_with(APP_EXE_NAME)) {
+            let Some(proc_exe) = p.exe() else {
+                return false;
+            };
+            let proc_canon = proc_exe.canonicalize().unwrap_or_else(|_| proc_exe.to_path_buf());
+            if !proc_canon
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&expected_exe.to_string_lossy())
+            {
                 return false;
             }
             let mut session_id = 0u32;

@@ -1,63 +1,49 @@
+use std::sync::atomic::{AtomicU16, Ordering};
+
 use crate::resources::RESOURCES;
 use salvo::prelude::*;
 
-/// "SLU" interpreted as a base-36 number.
-pub const LOCAL_API_PORT: u16 = 37_074;
+/// Default local API port for Harbor Lite (isolated from Store Seelen UI's 37074).
+pub const LOCAL_API_PORT: u16 = 37_075;
 
-const SCALAR_HTML: &str = include_str!("./scalar.html");
+static ACTIVE_API_PORT: AtomicU16 = AtomicU16::new(LOCAL_API_PORT);
 
-/// Serves the Scalar API reference page. We render this ourselves instead of using
-/// `salvo_oapi::scalar::Scalar` so we can load the official Scalar CDN script directly
-/// and freely configure it (theme, GitHub link, etc.) in `scalar.html`.
-#[handler]
-async fn scalar_docs(res: &mut Response) {
-    res.render(Text::Html(SCALAR_HTML));
+/// Returns the active loopback HTTP/WS port configured via `harbor-lite.json`.
+pub fn active_api_port() -> u16 {
+    ACTIVE_API_PORT.load(Ordering::Acquire)
 }
 
-#[derive(serde::Serialize, salvo::oapi::ToSchema)]
+#[derive(serde::Serialize)]
 struct PingResponse {
     name: &'static str,
     version: &'static str,
 }
 
-/// Ping
-///
-/// Returns the name and version of the application.
-#[endpoint]
-async fn ping() -> Json<PingResponse> {
-    Json(PingResponse {
+/// Ping — returns the name and version of the application.
+#[handler]
+async fn ping(res: &mut Response) {
+    res.render(Json(PingResponse {
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
-    })
+    }));
 }
 
-/// Themes
-///
-/// Returns a list of all available themes.
-#[endpoint(tag("Resources"))]
-async fn themes() -> Json<Vec<std::sync::Arc<seelen_core::resource::Theme>>> {
-    Json(RESOURCES.themes())
+/// Themes — returns a list of all available themes.
+#[handler]
+async fn themes(res: &mut Response) {
+    res.render(Json(RESOURCES.themes()));
 }
 
-/// Icon Packs
-///
-/// Returns a list of all available icon packs.
-#[endpoint(tag("Resources"))]
-async fn icon_packs() -> Json<Vec<std::sync::Arc<seelen_core::resource::IconPack>>> {
-    Json(RESOURCES.icon_packs())
+/// Icon Packs — returns a list of all available icon packs.
+#[handler]
+async fn icon_packs(res: &mut Response) {
+    res.render(Json(RESOURCES.icon_packs()));
 }
 
-/// Theme Tokens
-///
-/// Returns the design tokens resolved from all currently enabled themes.
-/// Enabled themes are merged in activation order, so themes activated later
-/// take priority over the ones activated before them.
-#[endpoint(tag("Resources"))]
-async fn theme_tokens(
-    // Whether to resolve dark-mode tokens. Themes without `tokensDark` fall back to `tokens`.
-    dark: salvo::oapi::extract::QueryParam<bool, false>,
-) -> Json<seelen_core::resource::ThemeTokens> {
-    let dark = dark.into_inner().unwrap_or(false);
+/// Theme Tokens — returns merged design tokens resolved from all enabled themes.
+#[handler]
+async fn theme_tokens(req: &mut Request, res: &mut Response) {
+    let dark = req.query::<bool>("dark").unwrap_or(false);
     let state = crate::state::FULL_STATE.load();
 
     let themes_by_id: std::collections::HashMap<_, _> = RESOURCES
@@ -84,14 +70,8 @@ async fn theme_tokens(
             |acc, tokens| acc.merge(tokens),
         );
 
-    Json(tokens)
+    res.render(Json(tokens));
 }
-
-/* #[endpoint]
-async fn settings() -> Json<seelen_core::state::Settings> {
-    let state = crate::state::FULL_STATE.load();
-    Json(&state.settings)
-} */
 
 /// Starts the background HTTP server on its own thread, with a dedicated single-threaded
 /// runtime, so it never competes with the main runtime workers. Intended to be called once
@@ -119,6 +99,12 @@ pub fn start_http_server() {
 }
 
 async fn run_http_server() {
+    let harbor_cfg = crate::state::harbor_lite::get_config();
+    let port = harbor_cfg.api_port;
+    ACTIVE_API_PORT.store(port, Ordering::Release);
+
+    // Harbor Lite: OpenAPI/Scalar CDN docs (`/api-doc`) and `salvo/oapi` are stripped;
+    // `/ping`, `/resources/*`, and `/events` WebSocket stay 100% intact on loopback 127.0.0.1.
     let api = Router::new()
         .push(Router::with_path("ping").get(ping))
         .push(
@@ -128,16 +114,20 @@ async fn run_http_server() {
                 .push(Router::with_path("icon-packs").get(icon_packs)),
         );
 
-    let doc = OpenApi::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")).merge_router(&api);
-
-    let router = Router::new()
+    let mut router = Router::new()
         .push(api)
-        .push(doc.into_router("/api-doc/openapi.json"))
-        .push(Router::with_path("api-doc").goal(scalar_docs))
-        // internal, kept out of the public api docs
         .push(Router::with_path("events").goal(crate::server::events::events_ws));
 
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], LOCAL_API_PORT));
+    if harbor_cfg.api_enabled {
+        if let Err(err) = crate::server::auth::init_boot_token() {
+            log::error!("Failed to initialize Harbor Lite API token: {err}");
+        }
+        router = router.push(crate::server::api::build_api_router());
+    } else {
+        log::info!("Harbor Lite external /api/v1 & /dashboard disabled by harbor-lite.json");
+    }
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let acceptor = match TcpListener::new(addr).try_bind().await {
         Ok(acceptor) => acceptor,
         Err(err) => {

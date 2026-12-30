@@ -459,7 +459,7 @@ impl WindowsApi {
 
         // event sometimes is not emitted, so we manually emit it, this will cause 2 foreground events
         // if original was recieved, btw having it twice is better than nothing
-        HookManager::event_tx().send((WindowEvent::Foregrounded, window))?;
+        HookManager::send((WindowEvent::Foregrounded, window));
         Ok(())
     }
 
@@ -945,7 +945,11 @@ impl WindowsApi {
     pub fn monitor_info(hmonitor: HMONITOR) -> Result<MONITORINFOEXW> {
         let mut ex_info = MONITORINFOEXW::default();
         ex_info.monitorInfo.cbSize = u32::try_from(std::mem::size_of::<MONITORINFOEXW>())?;
-        unsafe { GetMonitorInfoW(hmonitor, &mut ex_info.monitorInfo).ok() }?;
+        unsafe {
+            GetMonitorInfoW(hmonitor, &mut ex_info.monitorInfo)
+                .ok()
+                .filter_fake_error()
+        }?;
         Ok(ex_info)
     }
 

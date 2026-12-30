@@ -304,6 +304,16 @@ impl WebviewArgs {
         // "--disable-renderer-backgrounding"
         "--disable-sync",
         "--no-pings",
+        // Harbor Lite: suppress unused Chromium background services & browser prompts (WebView2 159 safe).
+        "--disable-default-apps",
+        "--disable-domain-reliability",
+        "--disable-client-side-phishing-detection",
+        "--disable-speech-api",
+        "--disable-notifications",
+        "--no-default-browser-check",
+        "--disable-prompt-on-repost",
+        // Harbor Lite: share renderer process across widgets by default to minimize RAM & warm-up latency.
+        "--process-per-site",
         // maybe causes more resources than it reduces
         // "--aggressive-cache-discard",
     ];
@@ -332,9 +342,7 @@ impl WebviewArgs {
     ];
 
     const UNSTABLE_OPTIMIZATIONS: &[&str] = &[
-        // this reduces ram usage but if a widget crashes it will crash
-        // all widgets with the same loader, so it's not worth it
-        "--process-per-site",
+        // `--process-per-site` is now always enabled in BASE_ARGS for Harbor Lite.
     ];
 
     pub fn create(with_gpu: bool, unstable_optimizations: bool) -> Self {

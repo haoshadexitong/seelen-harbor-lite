@@ -52,8 +52,15 @@ export class Widget_4 extends Widget_3 {
     this._visibilitySubs.forEach((cb) => cb(visible));
   }
 
+  /**
+   * Lifecycle hook invoked synchronously at the beginning of `show()`,
+   * allowing subclasses (e.g. `Widget`) to cancel pending focus-loss hide timers.
+   */
+  protected onBeforeShow(): void {}
+
   public async show(): Promise<void> {
     const token = ++this._visibilityToken;
+    this.onBeforeShow();
     this.setVisible(true);
     debouncedClose.cancel();
     await this.window.show();
@@ -74,8 +81,11 @@ export class Widget_4 extends Widget_3 {
     }
     await this.window.hide();
     // a show() may have been called while the window was hiding, don't schedule the close.
+    // When `closeOnHide` is false (`_destroyOnHide === false`), keep the widget mounted forever.
     if (this._destroyOnHide && token === this._visibilityToken) {
       debouncedClose();
+    } else if (!this._destroyOnHide) {
+      debouncedClose.cancel();
     }
   }
 

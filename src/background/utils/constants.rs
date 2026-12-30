@@ -48,7 +48,7 @@ impl SeelenCommon {
         let temp_dir = resolver
             .temp_dir()
             .expect("Failed to get temp dir")
-            .join("com.seelen.seelen-ui");
+            .join("com.harbor.seelen-lite");
 
         let system_dir = paths::os_root_dir().expect("Failed to get system dir");
 

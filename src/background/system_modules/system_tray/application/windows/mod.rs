@@ -20,11 +20,14 @@ use crate::{
     error::Result,
     platform::hook::{HookManager, WindowEvent},
     system_modules::system_tray::domain::{SystemTrayEvent, SystemTraySystem, TrayIconConfig},
-    utils::{keyed_debounce::KeyedDebounce, lock_free::SyncHashMap},
+    utils::{constants::SEELEN_COMMON, keyed_debounce::KeyedDebounce, lock_free::SyncHashMap},
     windows_api::WindowsApi,
 };
 
-use self::{tray_hook_loader::TrayHookLoader, tray_icon::SavedIconImage};
+use self::{
+    tray_hook_loader::TrayHookLoader,
+    tray_icon::{OwnerIconCache, cleanup_stale_tray_pngs},
+};
 
 /// Settings Explorer keeps for the icons (Windows 11 only), read once to import them.
 const NOTIFY_ICON_SETTINGS: &str = "Control Panel\\NotifyIconSettings";
@@ -59,6 +62,8 @@ impl SystemTraySystem for WindowsSystemTray {
     where
         F: Fn(SystemTrayEvent) + Send + Sync + 'static,
     {
+        cleanup_stale_tray_pngs(SEELEN_COMMON.app_temp_dir());
+
         let _ = self.state.on_event.set(Box::new(on_event));
         self.state.known_versions.replace(known_versions);
 
@@ -145,10 +150,8 @@ pub(super) struct TrayState {
     /// Process that owned each icon's window when it was registered, used to
     /// detect a recycled window handle.
     owners: SyncHashMap<String, u32>,
-    /// Icon images already written to disk, by owner (see `image_owner_key`) and `HICON`.
-    /// Apps like Task Manager switch between a few hidden icons on every update, so
-    /// each `HICON` is converted and written only once.
-    images: SyncHashMap<String, HashMap<isize, SavedIconImage>>,
+    /// Bounded per-owner content-addressed icon PNG cache (prevents #2129/#2149 PNG leaks).
+    images: SyncHashMap<String, OwnerIconCache>,
     /// Protocol version last negotiated by each icon key (see `TrayIconConfig::version`), to
     /// restore it on icons found again through `NIM_MODIFY`.
     known_versions: SyncHashMap<String, u32>,

@@ -175,7 +175,7 @@ fn init_zombie_window_killer() {
             .log_error();
 
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::thread::sleep(std::time::Duration::from_secs(5));
 
             // Pause when session is not interactive to reduce CPU usage
             if !crate::platform::session::is_interactive() {

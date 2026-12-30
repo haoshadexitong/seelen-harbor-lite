@@ -132,7 +132,7 @@ export function ResourceCard({ resource, kind, actions, body }: ResourceCardProp
       </div>
 
       <div className={cs.footer}>
-        {!resource.metadata.bundled && resource.metadata.path.includes("com.seelen.seelen-ui") && (
+        {!resource.metadata.bundled && resource.metadata.path.includes("com.harbor.seelen-lite") && (
           <Tooltip title={t("resources.delete")} placement="left">
             <Popconfirm
               title={t("action.confirm")}

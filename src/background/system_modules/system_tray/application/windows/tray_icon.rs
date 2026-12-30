@@ -1,7 +1,7 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle, WindowIdentity};
@@ -29,6 +29,140 @@ use crate::{
     windows_api::{WindowsApi, icon::convert_hicon_to_rgba_image},
 };
 use slu_ipc::messages::{IconEventData, TrayIconPatch, Win32TrayEvent};
+
+/// Default maximum number of distinct content-hashed PNG files kept per tray owner.
+/// Configurable via `harbor-lite.json` (`maxTrayIconsPerOwner`, clamped to 1..=16).
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_CACHED_IMAGES_PER_OWNER: usize = 4;
+
+fn max_cached_images_per_owner() -> usize {
+    #[cfg(test)]
+    {
+        MAX_CACHED_IMAGES_PER_OWNER
+    }
+    #[cfg(not(test))]
+    {
+        crate::state::harbor_lite::get_config().max_tray_icons_per_owner as usize
+    }
+}
+/// Maximum number of recent `HICON` handles mapped to content hashes per owner.
+const MAX_CACHED_HANDLES_PER_OWNER: usize = 8;
+
+/// Bounded per-owner content-addressed tray icon image cache.
+#[derive(Default)]
+pub(super) struct OwnerIconCache {
+    by_hash: VecDeque<(String, SavedIconImage)>,
+    by_handle: VecDeque<(isize, String)>,
+}
+
+impl OwnerIconCache {
+    fn get_by_handle(&self, icon_handle: isize) -> Option<SavedIconImage> {
+        let hash = self
+            .by_handle
+            .iter()
+            .rev()
+            .find_map(|(h, hash)| (*h == icon_handle).then_some(hash))?;
+        self.by_hash
+            .iter()
+            .find_map(|(k, img)| (k == hash).then(|| img.clone()))
+    }
+
+    fn record_handle(&mut self, icon_handle: isize, hash: String) {
+        self.by_handle.retain(|(h, _)| *h != icon_handle);
+        self.by_handle.push_back((icon_handle, hash));
+        while self.by_handle.len() > MAX_CACHED_HANDLES_PER_OWNER {
+            self.by_handle.pop_front();
+        }
+    }
+
+    fn insert_rgba(
+        &mut self,
+        dir: &Path,
+        owner_key: &str,
+        icon_handle: isize,
+        img: &image::RgbaImage,
+    ) -> Option<(SavedIconImage, Vec<PathBuf>)> {
+        let hash = image_to_hash(img);
+
+        // Reuse already-saved PNG for identical pixel content (zero disk write).
+        if let Some(pos) = self.by_hash.iter().position(|(k, _)| k == &hash) {
+            let (k, saved) = self.by_hash.remove(pos)?;
+            if !saved.path.exists() {
+                img.save(&saved.path).ok_logged()?;
+            }
+            self.by_hash.push_back((k, saved.clone()));
+            self.record_handle(icon_handle, hash);
+            return Some((saved, Vec::new()));
+        }
+
+        let safe_owner = sanitize_filename_component(owner_key);
+        let path = dir.join(format!("{safe_owner}__{hash}.png"));
+        if !path.exists() {
+            img.save(&path).ok_logged()?;
+        }
+
+        let saved = SavedIconImage {
+            hash: hash.clone(),
+            path,
+            is_glyph: is_glyph_image(img),
+        };
+        self.by_hash.push_back((hash.clone(), saved.clone()));
+        self.record_handle(icon_handle, hash);
+
+        let max_images = max_cached_images_per_owner();
+        let mut evicted = Vec::new();
+        while self.by_hash.len() > max_images {
+            if let Some((evicted_hash, evicted_img)) = self.by_hash.pop_front() {
+                self.by_handle.retain(|(_, h)| h != &evicted_hash);
+                evicted.push(evicted_img.path);
+            }
+        }
+        Some((saved, evicted))
+    }
+
+    fn drain_paths(&mut self) -> Vec<PathBuf> {
+        self.by_handle.clear();
+        self.by_hash.drain(..).map(|(_, img)| img.path).collect()
+    }
+}
+
+/// Removes stale root-level `*.png` files left in the app temp directory from prior runs,
+/// preserving subdirectories (`jump-list-icons/`, `taskbar-guard/`) and non-PNG files (`.dll`, `.json`).
+pub(super) fn cleanup_stale_tray_pngs(temp_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log::info!(
+            "Harbor Lite: purged {removed} stale root tray PNG file(s) from {}",
+            temp_dir.display()
+        );
+    }
+}
+
+fn sanitize_filename_component(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
 
 /// Events that can be emitted by `Systray`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,24 +234,39 @@ impl TrayState {
         }
     }
 
-    /// Image of the icon handle, converted and written to disk only the first time
-    /// it is seen for the owner.
+    /// Image of the icon handle, deduplicated by pixel content hash and bounded per owner
+    /// so dynamic 1 Hz tray icons never leak PNG files into `%TEMP%` (#2129/#2149).
     fn icon_image(&self, owner_key: &str, icon_handle: isize) -> Option<SavedIconImage> {
         if let Some(image) = self
             .images
-            .get(owner_key, |images| images.get(&icon_handle).cloned())
+            .get(owner_key, |cache| cache.get_by_handle(icon_handle))
             .flatten()
         {
             return Some(image);
         }
 
-        let image = save_icon_image(owner_key, icon_handle)?;
-        self.images.with_lock(|images| {
+        let img = convert_hicon_to_rgba_image(&HICON(icon_handle as _)).ok()?;
+        let (image, evicted) = self.images.with_lock(|images| {
             images
                 .entry(owner_key.to_string())
                 .or_default()
-                .insert(icon_handle, image.clone());
-        });
+                .insert_rgba(SEELEN_COMMON.app_temp_dir(), owner_key, icon_handle, &img)
+        })?;
+
+        if !evicted.is_empty() {
+            let active_paths: HashSet<PathBuf> = self
+                .icons
+                .map(|(_, icon)| icon.icon_path.clone())
+                .into_iter()
+                .flatten()
+                .collect();
+            for path in evicted {
+                if !active_paths.contains(&path) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
         Some(image)
     }
 
@@ -129,10 +278,10 @@ impl TrayState {
             .into_iter()
             .collect();
         let mut released = Vec::new();
-        self.images.retain(|(owner, images)| {
+        self.images.retain(|(owner, cache)| {
             let keep = owners.contains(owner);
             if !keep {
-                released.extend(images.drain().map(|(_, image)| image.path));
+                released.extend(cache.drain_paths());
             }
             keep
         });
@@ -257,6 +406,8 @@ impl TrayState {
             return None;
         }
 
+        let non_icon_changed = has_non_icon_change(&icon, icon_data);
+
         if let Some(uid) = icon_data.uid {
             icon.uid = Some(uid);
         }
@@ -282,7 +433,8 @@ impl TrayState {
             icon.is_blinking = true;
         }
 
-        // Avoid re-reading the icon image if it's the same as the existing icon.
+        // Avoid re-reading or re-emitting when a new HICON renders identical pixels.
+        let mut pixels_changed = false;
         if let Some(icon_handle) = icon_data.icon_handle
             && icon_handle != 0
             && icon.icon_handle != Some(icon_handle)
@@ -291,10 +443,14 @@ impl TrayState {
                 icon_handle,
             )
         {
+            let same_pixels = icon.icon_image_hash.as_deref() == Some(image.hash.as_str());
             icon.icon_handle = Some(icon_handle);
-            icon.icon_image_hash = Some(image.hash);
-            icon.icon_path = Some(image.path);
-            icon.is_glyph = image.is_glyph;
+            if !same_pixels {
+                icon.icon_image_hash = Some(image.hash);
+                icon.icon_path = Some(image.path);
+                icon.is_glyph = image.is_glyph;
+                pixels_changed = true;
+            }
         }
 
         if let Some(callback_message) = icon_data.callback_message {
@@ -310,6 +466,11 @@ impl TrayState {
         }
 
         self.icons.upsert(icon.session_id.clone(), icon.clone());
+        if !non_icon_changed && !pixels_changed {
+            // Identical pixels on a rotated HICON (or unextractable handle) with no metadata change:
+            // suppress redundant SystemTrayChanged IPC broadcast.
+            return None;
+        }
         Some(SystrayEvent::IconUpdate(icon))
     }
 
@@ -521,22 +682,6 @@ fn image_owner_key(window: Option<WindowIdentity>, session_id: &str) -> String {
     }
 }
 
-/// Saves the icon image as png in the temp dir, unless it is already there.
-fn save_icon_image(owner_key: &str, icon_handle: isize) -> Option<SavedIconImage> {
-    let img = convert_hicon_to_rgba_image(&HICON(icon_handle as _)).ok()?;
-    let path = SEELEN_COMMON
-        .app_temp_dir()
-        .join(format!("{owner_key}__{:x}.png", icon_handle as usize));
-    if !path.exists() {
-        img.save(&path).ok_logged()?;
-    }
-    Some(SavedIconImage {
-        hash: image_to_hash(&img),
-        path,
-        is_glyph: is_glyph_image(&img),
-    })
-}
-
 /// Computes a hash of the icon image.
 fn image_to_hash(icon_image: &image::RgbaImage) -> String {
     let mut hasher = DefaultHasher::new();
@@ -557,18 +702,15 @@ fn is_glyph_image(icon_image: &image::RgbaImage) -> bool {
     visible.all(|rgb| rgb == base)
 }
 
-/// Checks if the icon would change from the given patch.
-fn has_change(icon: &SysTrayIcon, data: &TrayIconPatch) -> bool {
+/// Checks if any non-pixel field (or entering blink state) would change from the given patch.
+fn has_non_icon_change(icon: &SysTrayIcon, data: &TrayIconPatch) -> bool {
     data.uid.is_some_and(|uid| icon.uid != Some(uid))
         || data
             .window_handle
             .is_some_and(|handle| icon.window_handle.map(|w| w.handle) != Some(handle))
         || data.guid.is_some_and(|guid| icon.guid != Some(guid))
         || data.tooltip.as_ref().is_some_and(|t| &icon.tooltip != t)
-        || data.icon_handle.is_some_and(|handle| match handle {
-            0 => !icon.is_blinking,
-            handle => icon.icon_handle != Some(handle),
-        })
+        || (data.icon_handle == Some(0) && !icon.is_blinking)
         || data
             .callback_message
             .is_some_and(|msg| icon.callback_message != Some(msg))
@@ -576,6 +718,14 @@ fn has_change(icon: &SysTrayIcon, data: &TrayIconPatch) -> bool {
         || data
             .is_visible
             .is_some_and(|visible| icon.is_visible != visible)
+}
+
+/// Checks if the icon would change from the given patch.
+fn has_change(icon: &SysTrayIcon, data: &TrayIconPatch) -> bool {
+    has_non_icon_change(icon, data)
+        || data
+            .icon_handle
+            .is_some_and(|handle| handle != 0 && icon.icon_handle != Some(handle))
 }
 
 /// Key identifying an icon during the session, as the shell does: its guid, or
@@ -801,5 +951,67 @@ mod tests {
             Some(4)
         );
         assert_eq!(*reported.lock(), [(guid.to_string(), 4)]);
+    }
+
+    #[test]
+    fn owner_icon_cache_bounds_disk_pngs_and_dedups_identical_pixels() {
+        let temp = std::env::temp_dir().join(format!("harbor-tray-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let mut cache = OwnerIconCache::default();
+        // 1. Identical pixels across 10 different HICONs produce only 1 PNG file.
+        let solid_a = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let mut first_path = None;
+        for h in 1isize..=10 {
+            let (saved, evicted) = cache.insert_rgba(&temp, "owner_a", h, &solid_a).unwrap();
+            assert!(evicted.is_empty());
+            if let Some(ref expected) = first_path {
+                assert_eq!(&saved.path, expected);
+            } else {
+                first_path = Some(saved.path);
+            }
+        }
+        assert_eq!(cache.by_hash.len(), 1);
+
+        // 2. 20 distinct dynamic frames (simulating 1 Hz Mem Reduct badge) stay bounded at 4 files.
+        for frame in 0u8..20 {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([frame, 100, 200, 255]));
+            let (_, evicted) = cache
+                .insert_rgba(&temp, "owner_a", 100 + frame as isize, &img)
+                .unwrap();
+            for p in evicted {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let png_count = std::fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+            .count();
+        assert!(
+            png_count <= MAX_CACHED_IMAGES_PER_OWNER,
+            "expected <= {MAX_CACHED_IMAGES_PER_OWNER} PNGs, found {png_count}"
+        );
+
+        // 3. Startup cleanup removes root PNGs while preserving subdirectories & non-PNGs.
+        let sub = temp.join("taskbar-guard");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_png = sub.join("keep.png");
+        let root_dll = temp.join("sluhk.dll");
+        std::fs::write(&sub_png, b"keep").unwrap();
+        std::fs::write(&root_dll, b"dll").unwrap();
+
+        cleanup_stale_tray_pngs(&temp);
+
+        let root_pngs = std::fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x == "png"))
+            .count();
+        assert_eq!(root_pngs, 0);
+        assert!(sub_png.exists());
+        assert!(root_dll.exists());
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

@@ -1,8 +1,28 @@
-use std::sync::LazyLock;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Instant;
 
 use owo_colors::OwoColorize;
 
 use crate::{error::Result, platform::paths};
+
+static LOG_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+static LOG_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
+static PROCESS_STARTED_AT: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+pub fn log_error_count() -> u64 {
+    LOG_ERROR_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn log_warn_count() -> u64 {
+    LOG_WARN_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn process_uptime_secs() -> u64 {
+    PROCESS_STARTED_AT.elapsed().as_secs()
+}
 
 pub struct SeelenLogger {}
 
@@ -24,20 +44,30 @@ impl SeelenLogger {
     const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024; // 5MB
 
     pub fn init() -> Result<()> {
-        let logs_folder = paths::local_data_dir()?.join("com.seelen.seelen-ui/logs");
+        let _ = *PROCESS_STARTED_AT;
+        let logs_folder = paths::local_data_dir()?.join("com.harbor.seelen-lite/logs");
         std::fs::create_dir_all(&logs_folder)?;
 
-        let log_path = logs_folder.join("Seelen UI.log");
+        let log_path = logs_folder.join("Harbor Lite.log");
         if log_path.exists() {
             let metadata = std::fs::metadata(&log_path)?;
             if metadata.len() > Self::MAX_LOG_SIZE {
-                let bak_path = logs_folder.join("Seelen UI.log.bak");
+                let bak_path = logs_folder.join("Harbor Lite.log.bak");
                 std::fs::rename(&log_path, &bak_path)?;
             }
         }
 
         let file_dispatch = fern::Dispatch::new()
             .format(|out, message, record| {
+                match record.level() {
+                    log::Level::Error => {
+                        LOG_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    log::Level::Warn => {
+                        LOG_WARN_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 out.finish(format_args!(
                     "{}[{}][{}] {}",
                     format_now(),
@@ -54,7 +84,7 @@ impl SeelenLogger {
             .level_for("os_info", log::LevelFilter::Error)
             .level_for("notify", log::LevelFilter::Error)
             .level_for("notify_debouncer_full", log::LevelFilter::Error)
-            .level_for("discord_presence", log::LevelFilter::Error)
+            .level_for("slu_ipc::app", log::LevelFilter::Debug)
             .level_for("wmi", log::LevelFilter::Error)
             .level_for("tungstenite", log::LevelFilter::Error)
             .level_for("tokio_tungstenite", log::LevelFilter::Error)

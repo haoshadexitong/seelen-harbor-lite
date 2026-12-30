@@ -3,24 +3,23 @@
 
 mod application;
 mod domain;
+pub mod harbor_lite;
 
 use std::{path::PathBuf, sync::Once};
 
 use seelen_core::{
     handlers::SeelenEvent,
-    resource::{IconPackEntry, Wallpaper},
+    resource::IconPackEntry,
     state::{
         AppConfig, PerformanceMode, Settings, ToolbarState, WegItems,
         by_monitor::MonitorConfiguration, by_wallpaper::WallpaperInstanceSettings,
     },
 };
 use tauri::WebviewWindow;
-use tauri_plugin_dialog::DialogExt;
 
 use crate::{
-    app::{emit_to_webviews, get_app_handle},
-    error::{Result, ResultLogExt},
-    utils::{constants::SEELEN_COMMON, date_based_hex_id},
+    app::emit_to_webviews,
+    error::Result,
     widgets::permissions::{WidgetPerm, request_widget_permission},
 };
 
@@ -29,7 +28,7 @@ use self::application::BUNDLED_SETTINGS_BY_APP;
 pub use self::{
     application::{
         AppSettings, FULL_STATE, PERFORMANCE_MODE, StateManager, TOOLBAR_ITEMS_MANAGER,
-        WEG_ITEMS_MANAGER, initialize_user_resources_watcher,
+        WEG_ITEMS_MANAGER, initialize_user_resources_watcher, is_stripped_widget,
     },
     domain::StateEvent,
 };
@@ -110,26 +109,7 @@ impl crate::tauri_handlers::Handlers {
     }
 
     pub fn state_request_wallpaper_addition() -> Result<()> {
-        get_app_handle()
-            .dialog()
-            .file()
-            .set_title("Pick Wallpapers")
-            .add_filter("video", &Wallpaper::SUPPORTED_VIDEOS)
-            .add_filter("image", &Wallpaper::SUPPORTED_IMAGES)
-            .pick_files(|picked| {
-                for path in picked.unwrap_or_default() {
-                    if let Ok(path) = path.simplified().into_path() {
-                        let folder_to_store = SEELEN_COMMON
-                            .user_wallpapers_path()
-                            .join(date_based_hex_id());
-                        crate::get_tokio_handle().spawn(async move {
-                            Wallpaper::create_from_file(&path, &folder_to_store, true)
-                                .await
-                                .log_error();
-                        });
-                    }
-                }
-            });
+        // Harbor Lite: wallpaper-manager is hard-stripped.
         Ok(())
     }
 

@@ -4,6 +4,10 @@ import { locale } from "./i18n/index.ts";
 import { lazyRune } from "libs/ui/svelte/utils/LazyRune.svelte.ts";
 
 let widget = Widget.getCurrent();
+const pauseWhenHidden = {
+  isVisible: () => widget.visible,
+  onVisibilityChange: (cb: (visible: boolean) => void) => widget.onVisibilityChange(cb),
+};
 
 const settings = lazyRune(() => Settings.getAsync());
 Settings.onChange((s) => (settings.value = s));
@@ -17,10 +21,10 @@ $effect.root(() => {
   });
 });
 
-let devices = lazyRune(() => invoke(SeelenCommand.GetBluetoothDevices));
+let devices = lazyRune(() => invoke(SeelenCommand.GetBluetoothDevices), { pauseWhenHidden });
 subscribe(SeelenEvent.BluetoothDevicesChanged, devices.setByPayload);
 
-let radios = lazyRune(() => invoke(SeelenCommand.GetRadios));
+let radios = lazyRune(() => invoke(SeelenCommand.GetRadios), { pauseWhenHidden });
 subscribe(SeelenEvent.RadiosChanged, radios.setByPayload);
 
 await Promise.all([devices.init(), radios.init()]);
@@ -37,11 +41,22 @@ let selectedDeviceId = $state<string | null>(null);
 let loadingDeviceId = $state<string | null>(null);
 let loadingOperation = $state<BluetoothOperation | null>(null);
 
+// Harbor Lite v3: 常驻蓝牙弹窗隐藏时无论是否触发 focus 事件都强制停止 BLE 扫描，杜绝后台扫描残留
+widget.onVisibilityChange((visible) => {
+  if (!visible) {
+    if (isScanning) {
+      invoke(SeelenCommand.StopBluetoothScanning).catch(console.error);
+      isScanning = false;
+    }
+    selectedDeviceId = null;
+  }
+});
+
 widget.window.onFocusChanged(async (e) => {
-  if (e.payload) {
+  if (e.payload && widget.visible) {
     await invoke(SeelenCommand.StartBluetoothScanning);
     isScanning = true;
-  } else {
+  } else if (!e.payload && isScanning) {
     await invoke(SeelenCommand.StopBluetoothScanning);
     isScanning = false;
     selectedDeviceId = null;

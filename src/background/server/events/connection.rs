@@ -31,12 +31,29 @@ pub async fn events_ws(req: &mut Request, res: &mut Response) -> Result<(), Stat
     };
 
     WebSocketUpgrade::new()
-        .upgrade(req, res, move |ws| handle_connection(ws, label))
+        .upgrade(req, res, move |ws| handle_connection(ws, label, Vec::new()))
         .await
 }
 
-async fn handle_connection(mut ws: WebSocket, label: String) {
+/// External authenticated WebSocket event stream handler (`/api/v1/events`) with optional
+/// initial event subscriptions from `?events=a,b`.
+pub async fn handle_external_connection(
+    ws: WebSocket,
+    label: String,
+    initial_events: Vec<String>,
+) {
+    handle_connection(ws, label, initial_events).await;
+}
+
+async fn handle_connection(mut ws: WebSocket, label: String, initial_events: Vec<String>) {
     let connection = EVENTS_HUB.connect(&label);
+    for event in initial_events {
+        if EVENTS_HUB.subscribe(&connection, &event)
+            && let Ok(ack) = serde_json::to_string(&ServerMessage::Ack { event })
+        {
+            let _ = ws.send(Message::text(ack)).await;
+        }
+    }
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.tick().await; // the first tick completes immediately
 

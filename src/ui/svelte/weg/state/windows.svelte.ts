@@ -1,12 +1,17 @@
 import { SeelenEvent, subscribe, Widget } from "@seelen-ui/lib";
-import { type FocusedApp, SeelenWegSide, type UserAppWindow, type UserAppWindowColors } from "@seelen-ui/lib/types";
+import {
+  type FocusedApp,
+  SeelenWegSide,
+  type UserAppWindow,
+  type UserAppWindowColors,
+  type UserAppWindowPreview,
+} from "@seelen-ui/lib/types";
 import { settingsState } from "./settings.svelte.ts";
 import { debounce } from "lodash";
 import type { AppOrFileWegItem } from "../types.ts";
 import {
   focused,
   interactables,
-  previews,
   selfWinId,
   virtualDesktops,
   widgetStatuses,
@@ -14,7 +19,10 @@ import {
 } from "./getters.svelte.ts";
 import { selectDockWindows } from "./dockWindows.ts";
 
-export { focused, interactables, previews, widgetStatuses, windowsColors };
+// Legacy inert export preserved only for unused UserApplicationPreview.svelte type-check compatibility.
+export const previews: { readonly value: Record<string, UserAppWindowPreview> } = { value: {} };
+
+export { focused, interactables, widgetStatuses, windowsColors };
 
 const widget = Widget.getCurrent();
 

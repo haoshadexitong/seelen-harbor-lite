@@ -4,7 +4,7 @@
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
   import moment from "moment";
 
-  const today = moment();
+  let today = $state(moment());
 
   const momentLang = $derived(globalState.momentLang);
 
@@ -15,6 +15,19 @@
   $effect(() => {
     date = moment().locale(momentLang);
     selectedDate = moment().locale(momentLang);
+  });
+
+  // Harbor Lite v3: 常驻复用日历跨午夜打开时自动刷新 today 与当前月视图
+  $effect(() => {
+    return Widget.getCurrent().onVisibilityChange((visible) => {
+      if (!visible) return;
+      const nowMoment = moment();
+      if (!nowMoment.isSame(today, "day")) {
+        today = nowMoment;
+        date = nowMoment.clone().locale(momentLang);
+        selectedDate = nowMoment.clone().locale(momentLang);
+      }
+    });
   });
 
   const weekDays = $derived.by(() => {

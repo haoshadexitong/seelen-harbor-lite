@@ -135,7 +135,9 @@ export class IconPackManager {
     if (!this.isListeningForChanges) {
       this.isListeningForChanges = true;
       const unlistenerIcons = await IconPackList.onChange((list) => {
-        this._availableIconPacks = JSON.parse(JSON.stringify(list.all()));
+        // Harbor Lite v3: EventsChannel.#onMessage 已为每条事件新解析独立 JSON 对象，
+        // 去除冗余的 JSON.parse(JSON.stringify(...)) 二次深拷贝以降低共享渲染器 GC 压力。
+        this._availableIconPacks = list.asArray();
         this.resolveAvailableIcons();
         this.cacheActiveIconPacks();
         this.callbacks.forEach((cb) => cb());

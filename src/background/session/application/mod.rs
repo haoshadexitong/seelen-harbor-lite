@@ -39,12 +39,12 @@ const WEBSITE_BASE_URL: &str = "https://staging.seelen.io";
 #[cfg(not(dev))]
 const WEBSITE_BASE_URL: &str = "https://seelen.io";
 
-/// Credential store resource identifier used for all Seelen auth tokens.
+/// Credential store resource identifier used for Harbor Lite auth tokens (isolated from Store Seelen UI).
 /// Dev and production builds use different keys so their sessions don't collide.
 #[cfg(dev)]
-const CREDENTIAL_RESOURCE: &str = "SeelenUI:auth:dev";
+const CREDENTIAL_RESOURCE: &str = "HarborLite:auth:dev";
 #[cfg(not(dev))]
-const CREDENTIAL_RESOURCE: &str = "SeelenUI:auth";
+const CREDENTIAL_RESOURCE: &str = "HarborLite:auth";
 const ACCESS_TOKEN_KEY: &str = "access_token";
 const REFRESH_TOKEN_KEY: &str = "refresh_token";
 

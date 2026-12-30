@@ -1,4 +1,5 @@
-//! `event_manager!`: a per-type event channel with copy-on-write subscribers.
+//! `event_manager!`: a per-type event channel with copy-on-write subscribers,
+//! backed by Harbor Lite's shared bounded FIFO worker pool (`utils::event_dispatcher`).
 
 #[macro_export]
 macro_rules! event_manager {
@@ -21,34 +22,58 @@ macro_rules! event_manager {
             >,
         > = std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(Vec::new()));
 
-        static THREAD_INIT: std::sync::Once = std::sync::Once::new();
+        /// Ensures at most one shared worker drains `CHANNEL` at a time (strict per-manager FIFO).
+        static DRAIN_SCHEDULED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
 
         #[allow(dead_code)]
         impl $name {
-            fn _init_thread() {
-                THREAD_INIT.call_once(|| {
-                    let rx = CHANNEL.1.clone();
-                    std::thread::spawn(move || {
-                        for event in rx {
-                            let subscribers = SUBSCRIBERS.load_full();
-                            for (_id, callback, _) in subscribers.iter() {
-                                callback(event.clone());
-                            }
+            fn _drain_channel() {
+                let rx = &CHANNEL.1;
+                loop {
+                    while let Ok(event) = rx.try_recv() {
+                        let subscribers = SUBSCRIBERS.load_full();
+                        for (_id, callback, _) in subscribers.iter() {
+                            callback(event.clone());
                         }
-                    });
-                });
+                    }
+                    DRAIN_SCHEDULED.store(false, std::sync::atomic::Ordering::Release);
+                    // Re-check after releasing the flag so a concurrent `send()` can never be lost.
+                    if rx.is_empty()
+                        || DRAIN_SCHEDULED
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
             }
 
-            pub fn event_tx() -> crossbeam_channel::Sender<$event> {
-                Self::_init_thread();
-                CHANNEL.0.clone()
+            fn _schedule_drain() {
+                if DRAIN_SCHEDULED
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    crate::utils::event_dispatcher::enqueue(Self::_drain_channel);
+                }
             }
 
             pub fn send(event: $event) {
-                Self::_init_thread();
                 if let Err(e) = CHANNEL.0.send(event) {
                     log::error!("Failed to send event: {e}");
+                    return;
                 }
+                Self::_schedule_drain();
             }
 
             pub fn subscribe<F>(callback: F) -> String

@@ -1,6 +1,5 @@
 pub mod native_wallpaper;
 mod storage;
-mod wallpapers;
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -18,8 +17,6 @@ use crate::system_modules::monitors::{MonitorManager, MonitorManagerEvent};
 use crate::utils::lock_free::{SyncHashMap, SyncVec};
 
 use super::domain::{VirtualDesktopEvent, get_indexes};
-
-pub use self::wallpapers::WorkspaceWallpapersManager;
 
 static WORKSPACES_MANAGER: LazyLock<VdManager> = LazyLock::new(VdManager::create);
 
@@ -73,8 +70,7 @@ impl VdManager {
         });
         manager.initialize().log_error();
 
-        // Initialize wallpaper manager and set initial wallpapers
-        WorkspaceWallpapersManager::init(&manager);
+        // Harbor Lite: wallpaper-manager is hard-stripped (no 300s rotation loop or native wallpaper sync).
         manager
     }
 
@@ -167,10 +163,8 @@ impl VdManager {
         });
         HookManager::set_event_handler_priority(&eid, 2);
 
-        // Save state on any change
-        Self::subscribe(|_e| {
-            storage::request_save();
-        });
+        // Harbor Lite: workspaces-viewer is hard-stripped; keep VdManager read-only in memory
+        // for Dock/Toolbar queries without spamming workspaces2.json on every window focus change.
         Ok(())
     }
 
@@ -440,9 +434,7 @@ impl VdManager {
             })
             .ok_or("Monitor not found")?;
 
-        // Set wallpaper to the new workspace
-        WorkspaceWallpapersManager::update_workspace_wallpapers_internal(self);
-
+        // Harbor Lite: wallpaper-manager is hard-stripped.
         Self::send(VirtualDesktopEvent::DesktopCreated(workspace_id.clone()));
         Ok(workspace_id)
     }
@@ -581,18 +573,13 @@ impl VdManager {
     /// Update z-order: move the window to the end of its workspace's list,
     /// so it is the last restored (and focused) when the workspace is restored.
     fn move_to_top(&self, window_id: WindowHandle) {
-        let mut updated = false;
         self.monitors.for_each(|(_, monitor)| {
             if let Some(workspace) = monitor.workspaces.get_by_window_id_mut(window_id)
                 && let Some(identity) = workspace.remove(window_id)
             {
                 workspace.windows.push(identity);
-                updated = true;
             }
         });
-        if updated {
-            storage::request_save();
-        }
     }
 
     /// Handles a window unminimized by the user (not by our workspace restore).

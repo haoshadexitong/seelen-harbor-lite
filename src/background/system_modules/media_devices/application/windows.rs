@@ -104,7 +104,7 @@ impl MediaDevicesSystem for WindowsMediaDevices {
                     }
                 }
                 None => {
-                    let endpoint = &device.volume_endpoint;
+                    let endpoint = &device.registration.volume_endpoint;
                     endpoint.SetMute(!endpoint.GetMute()?.as_bool(), &GUID::zeroed())?;
                 }
             }
@@ -127,6 +127,7 @@ impl MediaDevicesSystem for WindowsMediaDevices {
                 }
                 None => {
                     device
+                        .registration
                         .volume_endpoint
                         .SetMasterVolumeLevelScalar(level, &GUID::zeroed())?;
                 }
@@ -273,9 +274,12 @@ impl DevicesState {
     }
 
     fn release(&self) {
-        for (_, device) in self.inputs.take().into_iter().chain(self.outputs.take()) {
-            device.release();
-        }
+        // Dropping devices outside the map locks runs `DeviceRegistration::drop` and every
+        // `SessionRegistration::drop`, unregistering all COM callbacks without deadlocking.
+        let inputs = self.inputs.take();
+        let outputs = self.outputs.take();
+        drop(inputs);
+        drop(outputs);
         self.com
             .call(|state| {
                 unsafe {
@@ -306,20 +310,21 @@ impl DevicesState {
         let mut device = unsafe { NativeDevice::load(device)? };
         device.is_default_multimedia = self.is_default_device(&device, eMultimedia);
         device.is_default_communications = self.is_default_device(&device, eCommunications);
-        match device.r#type {
+        // Drop any replaced `NativeDevice` outside the map lock so its COM callbacks and
+        // audio-session notifications are unregistered immediately (prevents handle leaks).
+        let replaced = match device.r#type {
             MediaDeviceType::Input => self.inputs.upsert(device.id.clone(), device),
             MediaDeviceType::Output => self.outputs.upsert(device.id.clone(), device),
         };
+        drop(replaced);
         Ok(())
     }
 
     fn remove_device(&self, device_id: &str) {
-        if let Some(device) = self.inputs.remove(device_id) {
-            device.release();
-        };
-        if let Some(device) = self.outputs.remove(device_id) {
-            device.release();
-        };
+        let removed_in = self.inputs.remove(device_id);
+        let removed_out = self.outputs.remove(device_id);
+        drop(removed_in);
+        drop(removed_out);
     }
 
     fn is_default_device(&self, device: &NativeDevice, role: ERole) -> bool {
@@ -340,10 +345,12 @@ impl DevicesState {
             .unwrap_or(false)
     }
 
-    /// Runs `f` on the device with that id, wherever it is.
-    fn update_device(&self, device_id: &str, f: impl Fn(&mut NativeDevice)) {
-        self.inputs.get(device_id, &f);
-        self.outputs.get(device_id, &f);
+    /// Runs `f` on the device with that id, wherever it is, returning any collected result
+    /// so heavy RAII objects (e.g. removed sessions) can be dropped outside the map lock.
+    fn update_device<R>(&self, device_id: &str, mut f: impl FnMut(&mut NativeDevice) -> R) -> Option<R> {
+        self.inputs
+            .get(device_id, &mut f)
+            .or_else(|| self.outputs.get(device_id, f))
     }
 
     fn process_event(&self, event: &RawDevicesEvent) -> Result<()> {
@@ -397,19 +404,24 @@ impl DevicesState {
                 });
             }
             RawDevicesEvent::SessionAdded { device_id, session } => {
-                self.update_device(device_id, |device| {
-                    // a session can be reported twice when it is created while loading
-                    device.remove_session(&session.instance_id);
+                let stale = self.update_device(device_id, |device| {
+                    // Prune any sessions that expired silently without an OnStateChanged event,
+                    // and replace any duplicate reported while the device was loading.
+                    let mut dropped = device.take_expired_sessions();
+                    dropped.extend(device.take_session(&session.instance_id));
                     device.sessions.push(session.clone());
+                    dropped
                 });
+                drop(stale);
             }
             RawDevicesEvent::SessionRemoved {
                 device_id,
                 instance_id,
             } => {
-                self.update_device(device_id, |device| {
-                    device.remove_session(instance_id);
+                let removed = self.update_device(device_id, |device| {
+                    device.take_session(instance_id)
                 });
+                drop(removed);
             }
             RawDevicesEvent::SessionVolumeChanged {
                 device_id,
@@ -429,20 +441,41 @@ impl DevicesState {
     }
 }
 
-/// An audio endpoint and the COM objects watching it.
-#[derive(Debug, Clone)]
-struct NativeDevice {
+/// RAII guard for endpoint-level COM callbacks. Dropping unregisters volume & session-created
+/// notifications exactly once so replaced or removed endpoints never leak AudioSes waits.
+#[derive(Debug)]
+struct DeviceRegistration {
     volume_endpoint: IAudioEndpointVolume,
     volume_callback: IAudioEndpointVolumeCallback,
     session_manager: Option<IAudioSessionManager2>,
     session_created_callback: Option<IAudioSessionNotification>,
+}
+
+impl Drop for DeviceRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            self.volume_endpoint
+                .UnregisterControlChangeNotify(&self.volume_callback)
+                .log_error();
+            if let (Some(sm), Some(cb)) = (&self.session_manager, &self.session_created_callback) {
+                sm.UnregisterSessionNotification(cb).log_error();
+            }
+        }
+    }
+}
+
+/// An audio endpoint and the COM objects watching it.
+/// Field order matters: `sessions` drops before `registration` so every session unregisters cleanly.
+#[derive(Debug)]
+struct NativeDevice {
+    sessions: Vec<NativeSession>,
+    registration: DeviceRegistration,
     // ---
     id: String,
     name: String,
     r#type: MediaDeviceType,
     is_default_multimedia: bool,
     is_default_communications: bool,
-    sessions: Vec<NativeSession>,
     volume: f32,
     muted: bool,
 }
@@ -472,6 +505,8 @@ impl NativeDevice {
                 device_id: device_id.clone(),
             });
 
+            volume_endpoint.RegisterControlChangeNotify(&volume_callback)?;
+
             let device = NativeDevice {
                 id: device_id.clone(),
                 name: properties.GetValue(&PKEY_Device_FriendlyName)?.to_string(),
@@ -481,15 +516,14 @@ impl NativeDevice {
                 sessions,
                 volume: volume_endpoint.GetMasterVolumeLevelScalar()?,
                 muted: volume_endpoint.GetMute()?.as_bool(),
-                volume_endpoint,
-                volume_callback,
-                session_manager,
-                session_created_callback,
+                registration: DeviceRegistration {
+                    volume_endpoint,
+                    volume_callback,
+                    session_manager,
+                    session_created_callback,
+                },
             };
 
-            device
-                .volume_endpoint
-                .RegisterControlChangeNotify(&device.volume_callback)?;
             Ok(device)
         }
     }
@@ -520,14 +554,9 @@ impl NativeDevice {
             let enumerator = sm.GetSessionEnumerator()?;
             for session_idx in 0..enumerator.GetCount()? {
                 let session: IAudioSessionControl2 = enumerator.GetSession(session_idx)?.cast()?;
-                if session
-                    .GetState()
-                    .is_ok_and(|state| state == AudioSessionStateExpired)
-                {
-                    continue;
-                }
                 match NativeSession::load(session, device_id) {
-                    Ok(s) => sessions.push(s),
+                    Ok(Some(s)) => sessions.push(s),
+                    Ok(None) => {}
                     Err(e) => log::error!("Failed to load session: {e:?}"),
                 }
             }
@@ -566,7 +595,7 @@ impl NativeDevice {
         self.sessions
             .iter()
             .filter(|s| s.app_id == target.app_id)
-            .filter_map(|s| s.controls.cast().ok())
+            .filter_map(|s| s.registration.controls.cast().ok())
             .collect()
     }
 
@@ -576,33 +605,66 @@ impl NativeDevice {
             .find(|s| s.instance_id == instance_id)
     }
 
-    fn remove_session(&mut self, instance_id: &str) {
+    fn take_session(&mut self, instance_id: &str) -> Vec<NativeSession> {
+        let mut removed = Vec::new();
         for session in std::mem::take(&mut self.sessions) {
             if session.instance_id == instance_id {
-                session.release();
-                continue;
+                removed.push(session);
+            } else {
+                self.sessions.push(session);
             }
-            self.sessions.push(session);
         }
+        removed
     }
 
-    fn release(&self) {
-        unsafe {
-            self.volume_endpoint
-                .UnregisterControlChangeNotify(&self.volume_callback)
-                .log_error();
-            if let (Some(sm), Some(cb)) = (&self.session_manager, &self.session_created_callback) {
-                sm.UnregisterSessionNotification(cb).log_error();
+    fn take_expired_sessions(&mut self) -> Vec<NativeSession> {
+        let mut removed = Vec::new();
+        for session in std::mem::take(&mut self.sessions) {
+            let expired = unsafe {
+                session
+                    .registration
+                    .controls
+                    .GetState()
+                    .map(|state| state == AudioSessionStateExpired)
+                    .unwrap_or(true)
+            };
+            if expired {
+                removed.push(session);
+            } else {
+                self.sessions.push(session);
             }
-        };
+        }
+        removed
+    }
+}
+
+/// RAII guard for a registered `IAudioSessionEvents` callback. Shared via `Arc` across
+/// `NativeSession` clones so `UnregisterAudioSessionNotification` runs automatically and
+/// exactly once when the last clone drops (eliminating orphaned AudioSes Process/Event/Wait handles).
+#[derive(Debug)]
+struct SessionRegistration {
+    controls: IAudioSessionControl2,
+    events_callback: IAudioSessionEvents,
+}
+
+// SAFETY: `SessionRegistration` is only mutated on drop and AudioSes COM controls are MTA-safe.
+unsafe impl Send for SessionRegistration {}
+unsafe impl Sync for SessionRegistration {}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .controls
+                .UnregisterAudioSessionNotification(&self.events_callback);
+        }
     }
 }
 
 /// An audio session of a device and the COM objects watching it.
 #[derive(Debug, Clone)]
 struct NativeSession {
-    controls: IAudioSessionControl2,
-    events_callback: IAudioSessionEvents,
+    registration: Arc<SessionRegistration>,
     // ---
     id: String,
     instance_id: String,
@@ -616,8 +678,17 @@ struct NativeSession {
 }
 
 impl NativeSession {
-    unsafe fn load(session: IAudioSessionControl2, device_id: &str) -> Result<Self> {
+    /// Returns `Ok(None)` if the session is already expired so we never register
+    /// `IAudioSessionEvents` (and leak AudioSes wait handles) for dead sessions.
+    unsafe fn load(session: IAudioSessionControl2, device_id: &str) -> Result<Option<Self>> {
         unsafe {
+            if session
+                .GetState()
+                .is_ok_and(|state| state == AudioSessionStateExpired)
+            {
+                return Ok(None);
+            }
+
             let session_id = WindowsString::from(session.GetSessionIdentifier()?).to_string();
             let instance_id =
                 WindowsString::from(session.GetSessionInstanceIdentifier()?).to_string();
@@ -630,6 +701,13 @@ impl NativeSession {
                 instance_id: instance_id.clone(),
             });
 
+            session.RegisterAudioSessionNotification(&events_callback)?;
+
+            let registration = Arc::new(SessionRegistration {
+                controls: session,
+                events_callback,
+            });
+
             let session = NativeSession {
                 app_id: Self::app_id(&process, is_system, &session_id),
                 id: session_id,
@@ -640,14 +718,10 @@ impl NativeSession {
                 is_system,
                 volume: volume.GetMasterVolume()?,
                 muted: volume.GetMute()?.as_bool(),
-                controls: session,
-                events_callback,
+                registration,
             };
 
-            session
-                .controls
-                .RegisterAudioSessionNotification(&session.events_callback)?;
-            Ok(session)
+            Ok(Some(session))
         }
     }
 
@@ -702,14 +776,6 @@ impl NativeSession {
             is_system: self.is_system,
             volume: self.volume,
             muted: self.muted,
-        }
-    }
-
-    fn release(self) {
-        unsafe {
-            self.controls
-                .UnregisterAudioSessionNotification(&self.events_callback)
-                .log_error();
         }
     }
 }
@@ -794,10 +860,11 @@ impl IAudioSessionNotification_Impl for DeviceEventHandler_Impl {
         if let Some(new_session) = new_session.as_ref() {
             let new_session: IAudioSessionControl2 = new_session.cast()?;
             match unsafe { NativeSession::load(new_session, &self.device_id) } {
-                Ok(session) => DevicesState::send(RawDevicesEvent::SessionAdded {
+                Ok(Some(session)) => DevicesState::send(RawDevicesEvent::SessionAdded {
                     device_id: self.device_id.clone(),
                     session,
                 }),
+                Ok(None) => {}
                 Err(e) => log::error!("Failed to load session: {e:?}"),
             }
         }

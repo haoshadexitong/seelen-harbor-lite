@@ -1,8 +1,10 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use slu_utils::{Debounce, debounce};
 
@@ -36,7 +38,31 @@ fn real_path_for_ext(path: &Path) -> std::borrow::Cow<'_, std::path::Path> {
 
 pub struct IconExtractor {
     failures: SyncVec<IconExtractorRequest>,
+    in_flight: Mutex<HashSet<IconExtractorRequest>>,
     save_failures: Debounce<()>,
+}
+
+/// Returns `true` for empty requests that can never resolve to a valid icon.
+fn is_empty_request(request: &IconExtractorRequest) -> bool {
+    match request {
+        IconExtractorRequest::AppUMID(umid) => umid.trim().is_empty(),
+        IconExtractorRequest::Path(path) => path.as_os_str().is_empty(),
+        IconExtractorRequest::Extension(ext) => ext.trim().is_empty(),
+    }
+}
+
+/// Returns `true` for expected extraction misses (dangling shortcuts, missing files,
+/// `.url` files without `IconFile`, default shell icon index 0, or unloaded PropertyStore UMIDs)
+/// that should log at `debug!` rather than polluting logs with `[ERROR]`.
+fn is_expected_icon_miss(err_msg: &str) -> bool {
+    err_msg.contains("File not found:")
+        || err_msg.contains("No shortcut found for umid")
+        || err_msg.contains("Url does not have IconFile")
+        || err_msg.contains("Icon index is 0")
+        || err_msg.contains("Icon index ")
+        || err_msg.contains("Failed to get file information")
+        || err_msg.contains("cannot find the file")
+        || err_msg.contains("cannot find the path")
 }
 
 /// Represents a request to extract an icon.
@@ -45,7 +71,7 @@ pub struct IconExtractor {
 /// - `Path`: extract from a specific file path (used for exe/lnk/url).
 /// - `Extension`: marks an entire file extension as failed (e.g. `"js"` covers all `*.js` files).
 ///   This avoids storing hundreds of individual path failures for non-executable file types.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IconExtractorRequest {
     AppUMID(String),
     Path(PathBuf),
@@ -67,6 +93,7 @@ impl IconExtractor {
     fn create() -> Self {
         let mut extractor = Self {
             failures: SyncVec::new(),
+            in_flight: Mutex::new(HashSet::new()),
             save_failures: debounce(
                 |_| {
                     let path = SEELEN_COMMON.app_cache_dir().join(FAILURES_CACHE_FILE);
@@ -83,17 +110,26 @@ impl IconExtractor {
 
         Self::subscribe(|task| {
             let m = Self::instance();
-            if m.is_failed(&task.request) {
-                return;
-            }
+            let result = if m.is_failed(&task.request) {
+                Ok(())
+            } else {
+                Self::process(&task.request)
+            };
 
-            if let Err(err) = Self::process(&task.request) {
+            if let Err(err) = result {
                 if !task.revalidating {
-                    log::error!("Failed to extract icon: {err}");
+                    let msg = err.to_string();
+                    if is_expected_icon_miss(&msg) {
+                        log::debug!("Skipping unresolvable icon ({:?}): {msg}", task.request);
+                    } else {
+                        log::warn!("Failed to extract icon ({:?}): {err}", task.request);
+                    }
                 }
-                m.record_failure(task.request);
+                m.record_failure(task.request.clone());
                 m.save_failures.call(());
             }
+
+            m.in_flight.lock().remove(&task.request);
         });
 
         StartMenuManager::subscribe(|event| {
@@ -121,6 +157,12 @@ impl IconExtractor {
     }
 
     pub fn request(&self, request: IconExtractorRequest) {
+        if is_empty_request(&request) || self.is_failed(&request) {
+            return;
+        }
+        if !self.in_flight.lock().insert(request.clone()) {
+            return;
+        }
         Self::send(IconExtractorTask {
             request,
             revalidating: false,
@@ -226,5 +268,40 @@ impl IconExtractor {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_requests_are_rejected() {
+        assert!(is_empty_request(&IconExtractorRequest::Path(PathBuf::new())));
+        assert!(is_empty_request(&IconExtractorRequest::AppUMID("   ".into())));
+        assert!(!is_empty_request(&IconExtractorRequest::Path(PathBuf::from(
+            r"C:\Windows\notepad.exe"
+        ))));
+    }
+
+    #[test]
+    fn expected_icon_misses_classify_as_debug() {
+        assert!(is_expected_icon_miss(
+            "App(\"File not found: C:\\\\NonExistent\\\\MissingApp\")"
+        ));
+        assert!(is_expected_icon_miss("App(\"No shortcut found for umid Foo.Bar\")"));
+        assert!(is_expected_icon_miss("App(\"Url does not have IconFile\")"));
+        assert!(is_expected_icon_miss("App(\"Icon index is 0\")"));
+        assert!(!is_expected_icon_miss("Io(PermissionDenied)"));
+    }
+
+    #[test]
+    fn in_flight_set_deduplicates_requests() {
+        let in_flight = Mutex::new(HashSet::new());
+        let req = IconExtractorRequest::Path(PathBuf::from(r"C:\foo\bar.lnk"));
+        assert!(in_flight.lock().insert(req.clone()));
+        assert!(!in_flight.lock().insert(req.clone()));
+        assert!(in_flight.lock().remove(&req));
+        assert!(in_flight.lock().insert(req));
     }
 }

@@ -2,11 +2,18 @@ pub struct AppError {
     code: u16, // used for http responses
     msg: String,
     backtrace: backtrace::Backtrace,
+    is_fake_win32_ok: bool,
 }
 
 impl AppError {
     pub fn code(&self) -> u16 {
         self.code
+    }
+
+    /// True when this error wraps a Win32 `HRESULT(0x00000000)` (`S_OK`) false-positive
+    /// from an unguarded `BOOL::ok()` call whose `GetLastError()` was `0`.
+    pub fn is_fake_win32_ok(&self) -> bool {
+        self.is_fake_win32_ok
     }
 }
 
@@ -22,11 +29,30 @@ macro_rules! define_app_errors {
                     // symbols are resolved lazily on Debug, resolving here is very expensive
                     // (~800ms the first time on debug builds) and most errors are never printed.
                     let backtrace = backtrace::Backtrace::new_unresolved();
-                    AppError { code: 0, msg: format!("{}({:?})", stringify!($variant), err), backtrace }
+                    AppError {
+                        code: 0,
+                        msg: format!("{}({:?})", stringify!($variant), err),
+                        backtrace,
+                        is_fake_win32_ok: false,
+                    }
                 }
             }
         )*
     };
+}
+
+#[cfg(windows)]
+impl From<windows::core::Error> for AppError {
+    fn from(err: windows::core::Error) -> Self {
+        let is_fake_win32_ok = err.code().is_ok();
+        let backtrace = backtrace::Backtrace::new_unresolved();
+        AppError {
+            code: 0,
+            msg: format!("Windows({err:?})"),
+            backtrace,
+            is_fake_win32_ok,
+        }
+    }
 }
 
 define_app_errors!(
@@ -35,8 +61,6 @@ define_app_errors!(
     Tauri(tauri::Error);
     Logger(log::SetLoggerError);
     Lib(seelen_core::SeelenLibError);
-    #[cfg(windows)]
-    Windows(windows::core::Error);
     #[cfg(windows)]
     WMI(wmi::WMIError);
     SerdeJson(serde_json::Error);
@@ -53,7 +77,6 @@ define_app_errors!(
     Base64Decode(base64::DecodeError);
     WideStringNull(widestring::error::MissingNulTerminator);
     Reqwest(reqwest::Error);
-    Updater(tauri_plugin_updater::Error);
     #[cfg(windows)]
     WinScreenshot(win_screenshot::capture::WSError);
     TryFromSliceError(std::array::TryFromSliceError);
@@ -157,6 +180,7 @@ impl From<std::process::Output> for AppError {
             code: 0,
             msg,
             backtrace,
+            is_fake_win32_ok: false,
         }
     }
 }
@@ -173,6 +197,7 @@ impl From<reqwest::StatusCode> for AppError {
             code: status.as_u16(),
             msg: status.canonical_reason().unwrap_or("Unknown").to_string(),
             backtrace: backtrace::Backtrace::new_unresolved(),
+            is_fake_win32_ok: false,
         }
     }
 }
@@ -222,7 +247,18 @@ impl<T, E: Into<AppError>> ResultLogExt for core::result::Result<T, E> {
     #[track_caller]
     fn log_error(self) {
         if let Err(err) = self {
-            log::error!("{:?}", err.into());
+            let loc = std::panic::Location::caller();
+            let app_err: AppError = err.into();
+            if app_err.is_fake_win32_ok() {
+                log::debug!(
+                    "[{}:{}] Ignored benign Win32 S_OK error: {}",
+                    loc.file(),
+                    loc.line(),
+                    app_err
+                );
+            } else {
+                log::error!("[{}:{}] {:?}", loc.file(), loc.line(), app_err);
+            }
         }
     }
 
@@ -232,7 +268,18 @@ impl<T, E: Into<AppError>> ResultLogExt for core::result::Result<T, E> {
         match self {
             Ok(ok) => Some(ok),
             Err(err) => {
-                log::error!("{:?}", err.into());
+                let loc = std::panic::Location::caller();
+                let app_err: AppError = err.into();
+                if app_err.is_fake_win32_ok() {
+                    log::debug!(
+                        "[{}:{}] Ignored benign Win32 S_OK error: {}",
+                        loc.file(),
+                        loc.line(),
+                        app_err
+                    );
+                } else {
+                    log::error!("[{}:{}] {:?}", loc.file(), loc.line(), app_err);
+                }
                 None
             }
         }
@@ -240,3 +287,19 @@ impl<T, E: Into<AppError>> ResultLogExt for core::result::Result<T, E> {
 }
 
 pub type Result<T = ()> = core::result::Result<T, AppError>;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_win32_s_ok_is_classified_separately_from_real_errors() {
+        let s_ok = windows::core::Error::from_hresult(windows::core::HRESULT(0));
+        let app_ok: AppError = s_ok.into();
+        assert!(app_ok.is_fake_win32_ok());
+
+        let denied = windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED);
+        let app_denied: AppError = denied.into();
+        assert!(!app_denied.is_fake_win32_ok());
+    }
+}

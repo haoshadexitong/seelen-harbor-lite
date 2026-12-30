@@ -102,9 +102,36 @@ where
         self.0.lock().retain(|k, v| f((k, v)));
     }
 
+    /// Retains entries matching `f` and returns all removed values so the caller can drop
+    /// heavy RAII objects (e.g. WebView windows) after releasing the `TracedMutex`.
+    #[inline]
+    pub fn retain_and_collect<F>(&self, mut f: F) -> Vec<V>
+    where
+        F: FnMut((&K, &mut V)) -> bool,
+    {
+        let mut removed = Vec::new();
+        let mut guard = self.0.lock();
+        let mut kept = HashMap::with_capacity(guard.len());
+        for (k, mut v) in guard.drain() {
+            if f((&k, &mut v)) {
+                kept.insert(k, v);
+            } else {
+                removed.push(v);
+            }
+        }
+        *guard = kept;
+        removed
+    }
+
     #[inline]
     pub fn clear(&self) {
         self.0.lock().clear();
+    }
+
+    /// Empties the map and returns all removed values so they can be dropped outside the lock.
+    #[inline]
+    pub fn clear_and_collect(&self) -> Vec<V> {
+        self.0.lock().drain().map(|(_, v)| v).collect()
     }
 
     #[inline]

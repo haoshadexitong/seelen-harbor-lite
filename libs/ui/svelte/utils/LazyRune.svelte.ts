@@ -28,12 +28,38 @@
  * });
  * ```
  */
+export interface LazyRuneVisibilityGate {
+  isVisible: () => boolean;
+  onVisibilityChange: (cb: (visible: boolean) => void) => () => void;
+}
+
+export interface LazyRuneOptions {
+  /**
+   * Harbor Lite v3: 隐藏态更新门控。当弹窗处于隐藏状态（!isVisible()）时，仅在普通变量中缓存
+   * 最新一次事件快照而不触发 Svelte 响应式重绘；在弹窗即将显示（onVisibilityChange(true)）
+   * 时同步刷入，实现隐藏态 0% CPU 与 0 DOM 抖动。
+   */
+  pauseWhenHidden?: LazyRuneVisibilityGate;
+}
+
 export class LazyRune<T> {
   private _value = $state.raw<T>();
   private initialized = false;
+  private _hasPending = false;
+  private _pendingValue: T | undefined;
+  private _visibilityGate: LazyRuneVisibilityGate | undefined;
 
-  constructor(private initializer: () => Promise<T> | T) {
+  constructor(private initializer: () => Promise<T> | T, options?: LazyRuneOptions) {
     this.setByPayload = this.setByPayload.bind(this);
+    this._visibilityGate = options?.pauseWhenHidden;
+    this._visibilityGate?.onVisibilityChange((visible) => {
+      if (visible && this._hasPending) {
+        const next = this._pendingValue as T;
+        this._hasPending = false;
+        this._pendingValue = undefined;
+        this.value = next;
+      }
+    });
   }
 
   /**
@@ -86,6 +112,13 @@ export class LazyRune<T> {
    * ```
    */
   public setByPayload({ payload }: { payload: T }): void {
+    if (this.initialized && this._visibilityGate && !this._visibilityGate.isVisible()) {
+      this._pendingValue = payload;
+      this._hasPending = true;
+      return;
+    }
+    this._hasPending = false;
+    this._pendingValue = undefined;
     this.value = payload;
   }
 
@@ -102,22 +135,9 @@ export class LazyRune<T> {
  * Factory function to create a new LazyRune instance.
  *
  * @param initial - Function that returns the initial value (can be async)
+ * @param options - Optional visibility-gating configuration for keep-alive popups
  * @returns A new LazyRune instance
- *
- * @example
- * ```typescript
- * const systemColors = lazyRune(async () => {
- *   const colors = await UIColors.getAsync();
- *   return colors.inner;
- * });
- *
- * // Set up event listeners
- * await UIColors.onChange(systemColors.setByPayload);
- *
- * // Initialize
- * await systemColors.init();
- * ```
  */
-export function lazyRune<T>(initial: () => Promise<T> | T): LazyRune<T> {
-  return new LazyRune(initial);
+export function lazyRune<T>(initial: () => Promise<T> | T, options?: LazyRuneOptions): LazyRune<T> {
+  return new LazyRune(initial, options);
 }
