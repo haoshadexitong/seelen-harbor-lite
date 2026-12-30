@@ -54,7 +54,7 @@ os_info = "3.14.0"
 owo-colors = "4.2.3"
 parking_lot = "0.12.5"
 phf = { version = "0.14.0", features = ["macros"] }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 rand = "0.10.2"
 rustfft = "6"
 rusqlite = "0.40.2"
